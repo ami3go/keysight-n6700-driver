@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. See
 [`history/`](history/) for the detailed per-release record.
 
+## Unreleased
+
+### Added
+
+Optional measurement coupling for the virtual N6700 simulator (`keysight_n6700.sim_coupling`,
+`SimN6700Instrument.set_coupling()`). An external model can supply the *measured* values of one
+source channel and one electronic-load channel for `MEAS`/`FETC`, from typed snapshots of the
+programmed state, instead of the built-in approximations. A coupling that cannot represent the
+programmed state raises `CouplingError`; the simulator reports SCPI error -221 and returns no value
+(never an invented number). Other channels, setpoint queries and status are unchanged, and nothing
+changes when no coupling is set. Simulation only; no physical I/O.
+
 ## v0.10.0 — 2026-11-06
 
 Adds the electronic-load voltage-on setter that CP profiles need. Distribution version 0.10.0
