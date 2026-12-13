@@ -14,6 +14,7 @@ from scpi_driver_core.simulation.scripted import ScriptedScpiTransport
 from scpi_driver_core.transport.models import TransportDescriptor
 
 from .scpi import parse_channel_list
+from .sim_coupling import ChannelSnapshot, CoupledMeasurement, CouplingError, MeasurementCoupling
 
 #: Repeat counts and slew rates report INFinity as 9.9E37.
 _INFINITE = 9.9e37
@@ -227,6 +228,36 @@ class SimN6700Instrument:
         self.abort_settle_polls = 0
         # Instrument file system for MMEM:STOR/LOAD:ARB:SEQ.
         self.files: dict[str, tuple[str, list[dict[str, Any]], float, bool]] = {}
+        # Optional external model that supplies MEAS/FETC values of one source and one load channel.
+        self._coupling: MeasurementCoupling | None = None
+
+    def set_coupling(self, coupling: MeasurementCoupling | None) -> None:
+        """Attach (or remove) a measurement coupling for one source and one load channel."""
+        if coupling is None:
+            self._coupling = None
+            return
+        if not isinstance(coupling, MeasurementCoupling):
+            raise TypeError("a coupling needs source_channel, load_channel and measure()")
+        source = self.channels.get(coupling.source_channel)
+        load = self.channels.get(coupling.load_channel)
+        if source is None or load is None or coupling.source_channel == coupling.load_channel:
+            raise ValueError("the coupling must name two different installed channels")
+        if source.is_real_load or source.is_sim_load or source.is_smu:
+            raise ValueError("the coupled source channel must be a power-supply module")
+        if not (load.is_real_load or load.is_sim_load):
+            raise ValueError("the coupled load channel must be an electronic-load module")
+        self._coupling = coupling
+
+    def _snapshot(self, channel: int) -> ChannelSnapshot:
+        state = self.channels[channel]
+        return ChannelSnapshot(
+            channel=channel, model=state.model, enabled=state.enabled,
+            protection_active=state.protection_active,
+            voltage_setpoint_v=state.voltage, current_limit_a=state.current_limit,
+            load_mode=state.load_mode, load_current_a=state.load_current,
+            load_voltage_v=state.load_voltage, load_resistance_ohm=state.load_resistance,
+            load_power_w=state.load_power,
+        )
 
     _MODE_ATTRIBUTES: ClassVar[dict[str, str]] = {
         "VOLT": "voltage_mode",
@@ -1463,10 +1494,32 @@ class SimN6700Instrument:
                     state.completed_generation = None
                     state.operation_status &= ~(8 | 32)
             measurement_values: list[str] = []
+            coupled: CoupledMeasurement | None = None
+            coupling = self._coupling
+            if coupling is not None and (
+                coupling.source_channel in channels or coupling.load_channel in channels
+            ):
+                try:
+                    coupled = coupling.measure(
+                        self._snapshot(coupling.source_channel),
+                        self._snapshot(coupling.load_channel),
+                    )
+                except CouplingError as exc:
+                    # Never invent a value for a state the coupled model cannot represent.
+                    self._push_error(-221, f"Settings conflict: {exc}")
+                    return ""
             for channel in channels:
                 state = self.channels[channel]
                 active = state.enabled and not state.protection_active
-                if state.is_sim_load or state.is_real_load:
+                if coupled is not None and coupling is not None and channel == coupling.load_channel:
+                    measured_voltage = coupled.load_voltage_v if active else 0.0
+                    measured_current = coupled.load_current_a if active else 0.0
+                    measured_power = coupled.load_power_w if active else 0.0
+                elif coupled is not None and coupling is not None and channel == coupling.source_channel:
+                    measured_voltage = coupled.source_voltage_v if active else 0.0
+                    measured_current = coupled.source_current_a if active else 0.0
+                    measured_power = measured_voltage * measured_current
+                elif state.is_sim_load or state.is_real_load:
                     measured_voltage = state.load_voltage if active else 0.0
                     measured_current = state.load_current if active else 0.0
                     measured_power = (
