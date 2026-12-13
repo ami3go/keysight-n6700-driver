@@ -15,6 +15,13 @@ programmed state raises `CouplingError`; the simulator reports SCPI error -221 a
 (never an invented number). Other channels, setpoint queries and status are unchanged, and nothing
 changes when no coupling is set. Simulation only; no physical I/O.
 
+A coupling that also implements `DynamicMeasurementCoupling` is time-aware: the simulator tells it when
+the programmed state of its two channels changes (`state_changed`, also once when attached), stores the
+`TRIG:ACQ` source/level/slope settings, and routes `INIT:ACQ`, `TRIG:ACQ`, `ABOR:ACQ`, the operation-status
+bits and `FETC:ARR:VOLT?`/`FETC:ARR:CURR?` of the coupled channels through it, so a captured waveform and its
+trigger/completion status can come from a time-dependent model. Other channels and static couplings keep the
+legacy behaviour (bus trigger completes at once, constant arrays).
+
 ## v0.10.0 — 2026-11-06
 
 Adds the electronic-load voltage-on setter that CP profiles need. Distribution version 0.10.0
