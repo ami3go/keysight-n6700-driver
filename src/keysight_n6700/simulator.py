@@ -6,6 +6,7 @@ import copy
 import math
 import re
 import struct
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -14,7 +15,14 @@ from scpi_driver_core.simulation.scripted import ScriptedScpiTransport
 from scpi_driver_core.transport.models import TransportDescriptor
 
 from .scpi import parse_channel_list
-from .sim_coupling import ChannelSnapshot, CoupledMeasurement, CouplingError, MeasurementCoupling
+from .sim_coupling import (
+    AcquisitionConfig,
+    ChannelSnapshot,
+    CoupledMeasurement,
+    CouplingError,
+    DynamicMeasurementCoupling,
+    MeasurementCoupling,
+)
 
 #: Repeat counts and slew rates report INFinity as 9.9E37.
 _INFINITE = 9.9e37
@@ -90,6 +98,12 @@ class _ChannelState:
     measure_voltage_enabled: bool = False
     measure_current_enabled: bool = False
     sweep_offset_points: int = 0
+    # TRIG:ACQ settings (stored; only a dynamic coupling acts on them).
+    trigger_acq_source: str = "BUS"
+    trigger_acq_volt_level: float = 0.0
+    trigger_acq_curr_level: float = 0.0
+    trigger_acq_volt_slope: str = "POS"
+    trigger_acq_curr_slope: str = "POS"
     sweep_resolution: str = "RES20"
     acquisition_state: str = "idle"
     acquisition_generation: int = 0
@@ -230,11 +244,15 @@ class SimN6700Instrument:
         self.files: dict[str, tuple[str, list[dict[str, Any]], float, bool]] = {}
         # Optional external model that supplies MEAS/FETC values of one source and one load channel.
         self._coupling: MeasurementCoupling | None = None
+        self._dynamic_coupling: DynamicMeasurementCoupling | None = None
+        self._last_snapshots: tuple[ChannelSnapshot, ChannelSnapshot] | None = None
 
     def set_coupling(self, coupling: MeasurementCoupling | None) -> None:
         """Attach (or remove) a measurement coupling for one source and one load channel."""
         if coupling is None:
             self._coupling = None
+            self._dynamic_coupling = None
+            self._last_snapshots = None
             return
         if not isinstance(coupling, MeasurementCoupling):
             raise TypeError("a coupling needs source_channel, load_channel and measure()")
@@ -247,6 +265,93 @@ class SimN6700Instrument:
         if not (load.is_real_load or load.is_sim_load):
             raise ValueError("the coupled load channel must be an electronic-load module")
         self._coupling = coupling
+        self._dynamic_coupling = (
+            coupling if isinstance(coupling, DynamicMeasurementCoupling) else None
+        )
+        self._last_snapshots = None
+        self._notify_coupling()
+
+    def _notify_coupling(self) -> None:
+        """Tell a dynamic coupling when the programmed state of its two channels changed."""
+        coupling = self._dynamic_coupling
+        if coupling is None:
+            return
+        snapshots = (self._snapshot(coupling.source_channel), self._snapshot(coupling.load_channel))
+        if snapshots == self._last_snapshots:
+            return
+        self._last_snapshots = snapshots
+        try:
+            coupling.state_changed(*snapshots)
+        except CouplingError as exc:
+            self._push_error(-221, f"Settings conflict: {exc}")
+
+    def _dynamic_channel(self, channel: int) -> DynamicMeasurementCoupling | None:
+        coupling = self._dynamic_coupling
+        if coupling is not None and channel in (coupling.source_channel, coupling.load_channel):
+            return coupling
+        return None
+
+    def _refresh_dynamic_acquisitions(self) -> None:
+        """Bring digitizer status up to date from the coupling (time passes between commands)."""
+        coupling = self._dynamic_coupling
+        if coupling is None:
+            return
+        for channel in (coupling.source_channel, coupling.load_channel):
+            st = self.channels[channel]
+            if st.acquisition_state not in {"waiting", "active"}:
+                continue
+            try:
+                progress = coupling.acquisition_state(channel)
+            except CouplingError as exc:
+                self._push_error(-221, f"Settings conflict: {exc}")
+                progress = "aborted"
+            if progress == "waiting":
+                st.acquisition_state = "waiting"
+                st.operation_status |= 8 | 32
+            elif progress == "active":
+                st.acquisition_state = "active"
+                st.operation_status = (st.operation_status & ~8) | 32
+            elif progress == "complete":
+                st.acquisition_state = "complete"
+                st.completed_generation = st.acquisition_generation
+                st.operation_status &= ~(8 | 32)
+            else:
+                st.acquisition_state = "aborted" if progress == "aborted" else "idle"
+                st.completed_generation = None
+                st.operation_status &= ~(8 | 32)
+
+    def _array_values(
+        self, channel: int, quantity: str, constant: float, points: int,
+    ) -> tuple[float, ...] | None:
+        """Fetched array: from a dynamic coupling on a coupled channel, else the legacy constant."""
+        dynamic = self._dynamic_channel(channel)
+        if dynamic is None:
+            return (constant,) * points
+        try:
+            return tuple(dynamic.acquisition_fetch(channel, quantity))
+        except CouplingError as exc:
+            self._push_error(-221, f"Settings conflict: {exc}")
+            return None
+
+    def _acquisition_config(self, channel: int) -> AcquisitionConfig:
+        st = self.channels[channel]
+        source = st.trigger_acq_source.upper()
+        trigger_channel: int | None = None
+        level, slope = 0.0, "POS"
+        kind = source.rstrip("0123456789")
+        if kind in {"VOLT", "CURR"} and source[len(kind):].isdigit():
+            trigger_channel = int(source[len(kind):])
+            other = self.channels.get(trigger_channel)
+            if other is None:
+                raise CouplingError(f"trigger source {source} names an uninstalled channel")
+            level = other.trigger_acq_volt_level if kind == "VOLT" else other.trigger_acq_curr_level
+            slope = other.trigger_acq_volt_slope if kind == "VOLT" else other.trigger_acq_curr_slope
+            source = kind
+        return AcquisitionConfig(
+            channel=channel, points=st.sweep_points, interval_s=st.sweep_interval_s,
+            offset_points=st.sweep_offset_points, trigger_source=source,
+            trigger_channel=trigger_channel, level=level, slope=slope,
+        )
 
     def _snapshot(self, channel: int) -> ChannelSnapshot:
         state = self.channels[channel]
@@ -648,12 +753,14 @@ class SimN6700Instrument:
                 staged.append(unit)
                 continue
             current = self._execute_one(unit)
+            self._notify_coupling()
             if current is not None:
                 responses.append(current)
         # The committed setpoint must be installed even when an earlier
         # query returns a stale value (the real hardware's observed order).
         for unit in staged:
             self._execute_one(unit)
+            self._notify_coupling()
         if not responses:
             return None
         if len(responses) == 1:
@@ -667,6 +774,7 @@ class SimN6700Instrument:
         return ";".join(ascii_replies)
 
     def _execute_one(self, command: str) -> str | bytes | None:
+        self._refresh_dynamic_acquisitions()
         norm = " ".join(command.strip().split())
         upper = norm.upper()
         header = self._header(norm)
@@ -1434,10 +1542,32 @@ class SimN6700Instrument:
                 self.channels[ch].sweep_points = value
             return None
         if upper.startswith("TRIG:ACQ:SOUR"):
+            if not upper.startswith("TRIG:ACQ:SOUR?"):
+                source = upper.split(None, 1)[1].split(",")[0].strip()
+                for ch in self._channels_from_command(norm):
+                    self.channels[ch].trigger_acq_source = source
             return None
         if upper.startswith("TRIG:ACQ:VOLT:SLOP") or upper.startswith("TRIG:ACQ:CURR:SLOP"):
+            if not upper.split(None, 1)[0].endswith("?"):
+                slope = upper.split(None, 1)[1].split(",")[0].strip()
+                for ch in self._channels_from_command(norm):
+                    if upper.startswith("TRIG:ACQ:VOLT"):
+                        self.channels[ch].trigger_acq_volt_slope = slope
+                    else:
+                        self.channels[ch].trigger_acq_curr_slope = slope
             return None
         if upper.startswith("TRIG:ACQ:VOLT") or upper.startswith("TRIG:ACQ:CURR"):
+            if not upper.split(None, 1)[0].endswith("?"):
+                try:
+                    level = float(norm.split(None, 1)[1].split(",")[0])
+                except ValueError:
+                    self._push_error(-222, f"Data out of range: {norm}")
+                    return None
+                for ch in self._channels_from_command(norm):
+                    if upper.startswith("TRIG:ACQ:VOLT"):
+                        self.channels[ch].trigger_acq_volt_level = level
+                    else:
+                        self.channels[ch].trigger_acq_curr_level = level
             return None
         if upper.startswith("INIT:ACQ"):
             for ch in self._channels_from_command(norm):
@@ -1446,12 +1576,29 @@ class SimN6700Instrument:
                 st.completed_generation = None
                 st.acquisition_state = "waiting"
                 st.operation_status |= 8 | 32  # WTG_meas and MEAS_active
+                dynamic = self._dynamic_channel(ch)
+                if dynamic is not None:
+                    try:
+                        dynamic.acquisition_arm(self._acquisition_config(ch))
+                    except CouplingError as exc:
+                        self._push_error(-221, f"Settings conflict: {exc}")
+                        st.acquisition_state = "idle"
+                        st.operation_status &= ~(8 | 32)
             return None
         if upper.startswith("TRIG:ACQ"):
             for ch in self._channels_from_command(norm):
                 st = self.channels[ch]
                 if st.acquisition_state != "waiting":
                     self._push_error(-230, "Acquisition is not armed")
+                    continue
+                dynamic = self._dynamic_channel(ch)
+                if dynamic is not None:
+                    # A time-aware coupling decides when the capture completes.
+                    try:
+                        dynamic.acquisition_trigger(ch)
+                    except CouplingError as exc:
+                        self._push_error(-221, f"Settings conflict: {exc}")
+                    self._refresh_dynamic_acquisitions()
                     continue
                 st.acquisition_state = "complete"
                 st.completed_generation = st.acquisition_generation
@@ -1463,33 +1610,50 @@ class SimN6700Instrument:
                 st.acquisition_state = "aborted"
                 st.completed_generation = None
                 st.operation_status &= ~(8 | 32)
+                dynamic = self._dynamic_channel(ch)
+                if dynamic is not None:
+                    with suppress(CouplingError):
+                        dynamic.acquisition_abort(ch)
             return None
         if upper.startswith("FETC:ARR:VOLT?") or upper.startswith("FETCH:ARRAY:VOLTAGE?"):
             st = self.channels[self._channels_from_command(norm)[0]]
             if st.acquisition_state != "complete" or st.completed_generation != st.acquisition_generation:
                 self._push_error(-230, "No completed acquisition buffer")
                 return ""
+            channel = self._channels_from_command(norm)[0]
+            values = self._array_values(channel, "VOLT", st.voltage, st.sweep_points)
+            if values is None:
+                return ""
             if self.array_format == "REAL":
                 fmt = "<" if self.array_border == "SWAP" else ">"
-                payload = struct.pack(f"{fmt}{st.sweep_points}f", *([st.voltage] * st.sweep_points))
+                payload = struct.pack(f"{fmt}{len(values)}f", *values)
                 return encode_definite_length_block(payload) + b"\n"
-            return ",".join([str(st.voltage)] * st.sweep_points)
+            return ",".join(str(value) for value in values)
         if upper.startswith("FETC:ARR:CURR?") or upper.startswith("FETCH:ARRAY:CURRENT?"):
             st = self.channels[self._channels_from_command(norm)[0]]
             if st.acquisition_state != "complete" or st.completed_generation != st.acquisition_generation:
                 self._push_error(-230, "No completed acquisition buffer")
                 return ""
+            channel = self._channels_from_command(norm)[0]
+            values = self._array_values(channel, "CURR", st.current_limit, st.sweep_points)
+            if values is None:
+                return ""
             if self.array_format == "REAL":
                 fmt = "<" if self.array_border == "SWAP" else ">"
-                payload = struct.pack(f"{fmt}{st.sweep_points}f", *([st.current_limit] * st.sweep_points))
+                payload = struct.pack(f"{fmt}{len(values)}f", *values)
                 return encode_definite_length_block(payload) + b"\n"
-            return ",".join([str(st.current_limit)] * st.sweep_points)
+            return ",".join(str(value) for value in values)
 
         if header.startswith("MEAS:") or header.startswith("FETC:") or header.startswith("FETCH:"):
             channels = self._channels_from_command(norm)
             if header.startswith("MEAS:"):
                 for channel in channels:
                     state = self.channels[channel]
+                    if state.acquisition_state in {"waiting", "active"}:
+                        dynamic = self._dynamic_channel(channel)
+                        if dynamic is not None:
+                            with suppress(CouplingError):
+                                dynamic.acquisition_abort(channel)
                     state.acquisition_state = "idle"
                     state.completed_generation = None
                     state.operation_status &= ~(8 | 32)

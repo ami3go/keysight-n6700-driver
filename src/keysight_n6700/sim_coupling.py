@@ -50,6 +50,20 @@ class CoupledMeasurement:
     load_power_w: float
 
 
+@dataclass(frozen=True)
+class AcquisitionConfig:
+    """Programmed digitizer settings of one channel at the moment ``INIT:ACQ`` arms it."""
+
+    channel: int
+    points: int
+    interval_s: float
+    offset_points: int          # pre-trigger samples
+    trigger_source: str         # "BUS", "VOLT", "CURR", or the unsupported raw text (upper case)
+    trigger_channel: int | None  # channel whose level triggers (VOLT/CURR sources)
+    level: float
+    slope: str                  # "POS" or "NEG"
+
+
 @runtime_checkable
 class MeasurementCoupling(Protocol):
     source_channel: int
@@ -57,3 +71,28 @@ class MeasurementCoupling(Protocol):
 
     def measure(self, source: ChannelSnapshot, load: ChannelSnapshot) -> CoupledMeasurement:
         """Return the measured values, or raise ``CouplingError``."""
+
+
+@runtime_checkable
+class DynamicMeasurementCoupling(MeasurementCoupling, Protocol):
+    """A time-aware coupling: told when the programmed state changes, and drives digitizer captures.
+
+    The simulator calls ``state_changed`` after every command that changed the programmed state of
+    either coupled channel (and once when the coupling is attached), so the coupling can timestamp
+    changes with its own clock. Acquisition methods are used only for the two coupled channels;
+    ``acquisition_state`` returns one of ``waiting``, ``active``, ``complete``, ``aborted`` or
+    ``idle``. Any method may raise ``CouplingError``; the simulator reports SCPI -221 and never
+    invents a value.
+    """
+
+    def state_changed(self, source: ChannelSnapshot, load: ChannelSnapshot) -> None: ...
+
+    def acquisition_arm(self, config: AcquisitionConfig) -> None: ...
+
+    def acquisition_trigger(self, channel: int) -> None: ...
+
+    def acquisition_abort(self, channel: int) -> None: ...
+
+    def acquisition_state(self, channel: int) -> str: ...
+
+    def acquisition_fetch(self, channel: int, quantity: str) -> tuple[float, ...]: ...
