@@ -52,12 +52,16 @@ class CoupledMeasurement:
 
 @dataclass(frozen=True)
 class AcquisitionConfig:
-    """Programmed digitizer settings of one channel at the moment ``INIT:ACQ`` arms it."""
+    """Programmed digitizer settings of one channel at the moment ``INIT:ACQ`` arms it.
+
+    The record holds ``points`` samples, the first at ``trigger + offset_points * interval_s``; so a
+    negative ``offset_points`` captures ``-offset_points`` samples before the trigger sample.
+    """
 
     channel: int
     points: int
     interval_s: float
-    offset_points: int          # pre-trigger samples
+    offset_points: int          # SENS:SWE:OFFS:POIN, signed: negative = that many pre-trigger samples, positive = delay of the first sample after the trigger
     trigger_source: str         # "BUS", "VOLT", "CURR", or the unsupported raw text (upper case)
     trigger_channel: int | None  # channel whose level triggers (VOLT/CURR sources)
     level: float
