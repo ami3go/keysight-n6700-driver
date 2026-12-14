@@ -162,3 +162,15 @@ def test_set_coupling_rejects_objects_that_are_not_couplings():
         instrument().set_coupling(object())  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         SimN6700Instrument({1: "N6781A", 2: "N6791A"}, mainframe_model="N6700C").set_coupling(ResistorCoupling())
+
+
+def test_a_load_with_its_input_off_still_reads_the_coupled_terminal_voltage_but_no_current():
+    inst = instrument()
+    inst.set_coupling(ResistorCoupling())
+    setup(inst, source_on=True, load_on=False)
+    assert inst.execute("MEAS:VOLT? (@2)") == "6.0"          # open-circuit DUT output
+    assert inst.execute("MEAS:CURR? (@2)") == "0.0"
+    assert inst.execute("MEAS:POW? (@2)") == "0.0"
+    inst.execute("OUTP OFF,(@1)")
+    assert inst.execute("MEAS:VOLT? (@2)") == "0.0"          # an unpowered DUT shows nothing
+    assert drain(inst) == []
