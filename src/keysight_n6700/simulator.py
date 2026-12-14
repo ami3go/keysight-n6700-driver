@@ -1676,7 +1676,9 @@ class SimN6700Instrument:
                 state = self.channels[channel]
                 active = state.enabled and not state.protection_active
                 if coupled is not None and coupling is not None and channel == coupling.load_channel:
-                    measured_voltage = coupled.load_voltage_v if active else 0.0
+                    # An electronic load with its input off still measures the voltage at its
+                    # terminals (the DUT's open-circuit output); only its current and power are 0.
+                    measured_voltage = coupled.load_voltage_v if not state.protection_active else 0.0
                     measured_current = coupled.load_current_a if active else 0.0
                     measured_power = coupled.load_power_w if active else 0.0
                 elif coupled is not None and coupling is not None and channel == coupling.source_channel:

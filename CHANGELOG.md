@@ -5,6 +5,10 @@ All notable changes to this project are documented here. See
 
 ## Unreleased
 
+### Fixed
+
+With a measurement coupling set, an electronic-load channel whose input is OFF now reports the coupled terminal voltage (the DUT's open-circuit output) for `MEAS:VOLT?` instead of 0 V; its current and power stay 0. A powered DUT with the load off was previously unreadable, which made test bodies that check the output before enabling the load fail.
+
 ### Added
 
 Optional measurement coupling for the virtual N6700 simulator (`keysight_n6700.sim_coupling`,
