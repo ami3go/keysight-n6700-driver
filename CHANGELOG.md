@@ -11,6 +11,8 @@ With a measurement coupling set, an electronic-load channel whose input is OFF n
 
 ### Added
 
+`configure_digitize(..., function="both")` captures voltage and current in one acquisition on modules with `supports_simultaneous_vi` (N679xA loads). `fetch_digitized_arrays()` returns `(voltage, current)` with shared interval and offset; the single-function fetch is refused after `"both"` so a non-atomic pair cannot be built by accident. Not yet verified on hardware.
+
 Optional measurement coupling for the virtual N6700 simulator (`keysight_n6700.sim_coupling`,
 `SimN6700Instrument.set_coupling()`). An external model can supply the *measured* values of one
 source channel and one electronic-load channel for `MEAS`/`FETC`, from typed snapshots of the
