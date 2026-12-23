@@ -2301,14 +2301,14 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def configure_digitize(
         self,
         channel: int,
-        function: Literal["voltage", "current"],
+        function: Literal["voltage", "current", "both"],
         *,
         points: int,
         interval_s: float,
         offset_points: int = 0,
         alias: str | None = None,
     ) -> None:
-        """Select the measured quantity, sample interval, point count, and trigger offset for a buffered acquisition."""
+        """Select the measured quantity ("both" = simultaneous V and I), sample interval, point count, and trigger offset for a buffered acquisition."""
         self.load(channel, alias=alias).configure_digitize(
             function, points=points, interval_s=interval_s, offset_points=offset_points
         )
@@ -2507,6 +2507,18 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         """Retrieve validated buffered samples, using REAL32 for large captures by default."""
         return self.load(channel, alias=alias).fetch_digitized_array(
             function, transfer_format=transfer_format
+        )
+
+    def fetch_digitized_arrays(
+        self,
+        channel: int,
+        alias: str | None = None,
+        *,
+        transfer_format: Literal["auto", "ascii", "real32"] = "auto",
+    ) -> tuple[ArrayMeasurement, ArrayMeasurement]:
+        """Fetch (voltage, current) from one simultaneous ``configure_digitize("both")`` acquisition."""
+        return self.load(channel, alias=alias).fetch_digitized_arrays(
+            transfer_format=transfer_format
         )
 
     # -- protection / status --------------------------------------------------

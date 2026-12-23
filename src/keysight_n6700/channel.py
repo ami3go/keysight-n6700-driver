@@ -2933,7 +2933,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def __init__(self, driver: _DriverProtocol, channel: int, capabilities: ChannelCapabilities) -> None:
         super().__init__(driver, channel, capabilities)
-        self._digitize_function: Literal["voltage", "current"] | None = None
+        self._digitize_function: Literal["voltage", "current", "both"] | None = None
         self._digitize_interval_s: float | None = None
         self._digitize_offset_points: int | None = None
         self._digitize_timing: DigitizeTiming | None = None
@@ -4022,7 +4022,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def configure_digitize(
         self,
-        function: Literal["voltage", "current"],
+        function: Literal["voltage", "current", "both"],
         *,
         points: int,
         interval_s: float,
@@ -4030,15 +4030,23 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
     ) -> None:
         """Select the measured quantity, sample interval, point count, and trigger offset.
 
+        ``function="both"`` enables voltage and current in one acquisition
+        (modules with ``supports_simultaneous_vi``); fetch both arrays with
+        ``fetch_digitized_arrays``.
+
         ``offset_points`` moves the acquisition window relative to the
         trigger: negative values capture pre-trigger samples, positive values
         delay the first sample after the trigger by ``offset_points *
         interval_s``.
         """
         self._require_digitizing()
-        if function not in {"voltage", "current"}:
+        if function not in {"voltage", "current", "both"}:
             raise DriverArgumentValueError(
-                f"function must be 'voltage' or 'current', got {function!r}"
+                f"function must be 'voltage', 'current' or 'both', got {function!r}"
+            )
+        if function == "both" and not self.capabilities.supports_simultaneous_vi:
+            raise DriverUnsupportedOperationError(
+                f"{self.capabilities.model} cannot digitize voltage and current simultaneously"
             )
         if isinstance(points, bool) or not isinstance(points, int):
             raise DriverArgumentValueError(f"points must be an integer, got {points!r}")
@@ -4071,7 +4079,6 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             AcquisitionState.ABORTED,
         )
         self._driver._begin_digitize(self.channel)
-        scpi_function = "VOLT" if function == "voltage" else "CURR"
         self._digitize_timing = None
         try:
             previous_format = self._query("FORM?").strip().upper()
@@ -4087,9 +4094,12 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 # Keep the first pre-capture state across reconfigurations so
                 # abort_digitize() returns DC MEASure to its original aperture.
                 self._digitize_previous_sense = self._read_sense_state()
-            other = "CURR" if function == "voltage" else "VOLT"
-            self._write(f"SENS:FUNC:{other} OFF,{self._chan}")
-            self._write(f"SENS:FUNC:{scpi_function} ON,{self._chan}")
+            wanted = {"voltage": ("VOLT",), "current": ("CURR",), "both": ("VOLT", "CURR")}[function]
+            for kind in ("VOLT", "CURR"):
+                if kind not in wanted:
+                    self._write(f"SENS:FUNC:{kind} OFF,{self._chan}")
+            for kind in wanted:
+                self._write(f"SENS:FUNC:{kind} ON,{self._chan}")
             self._write(f"SENS:SWE:TINT {format_float(interval_s)},{self._chan}")
             self._write(f"SENS:SWE:POIN {points},{self._chan}")
             # Always write zero too: don't inherit a prior pre-trigger offset.
@@ -4633,6 +4643,94 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self._acquisition.aborted()
         self._driver._end_digitize(self.channel)
 
+    def _transfer_digitize_array(
+        self,
+        scpi_function: str,
+        timing: DigitizeTiming,
+        transfer_format: str,
+    ) -> tuple[tuple[float, ...], Literal["ascii", "real"], str | None]:
+        """Transfer one FETCh:ARRay buffer; caller restores the format afterwards."""
+        if transfer_format not in {"auto", "ascii", "real32"}:
+            raise DriverArgumentValueError(f"unknown waveform transfer format {transfer_format!r}")
+        real32 = transfer_format == "real32" or (
+            transfer_format == "auto" and timing.points >= 4096
+        )
+        payload_hash: str | None = None
+        data_format: Literal["ascii", "real"] = "ascii"
+        if not self._query("FORM?").strip().upper().startswith("ASC"):
+            raise DriverOperationUncertainError("digitizer transfer format changed unexpectedly")
+        if real32:
+            previous_border = self._query("FORM:BORD?").strip().upper()
+            if previous_border not in {"SWAP", "NORM"}:
+                raise DriverMalformedResponseError(
+                    f"unsupported instrument byte order {previous_border!r}"
+                )
+            self._write("FORM:BORD SWAP")
+            self._write("FORM REAL")
+            try:
+                if not self._query("FORM?").strip().upper().startswith("REAL"):
+                    raise DriverOperationUncertainError("instrument rejected REAL32 array format")
+                raw_bytes = self._driver._query_binary_scpi(
+                    f"FETC:ARR:{scpi_function}? {self._chan}",
+                    max_bytes=4 * timing.points,
+                )
+            finally:
+                # Always restore ASCII before ordinary text queries.
+                self._write("FORM ASC")
+                self._write(f"FORM:BORD {previous_border}")
+            values = parse_digitize_real32(raw_bytes, expected_points=timing.points)
+            payload_hash = hashlib.sha256(raw_bytes).hexdigest()
+            data_format = "real"
+        else:
+            raw = self._query(f"FETC:ARR:{scpi_function}? {self._chan}")
+            values = parse_digitize_ascii(raw, expected_points=timing.points)
+        return values, data_format, payload_hash
+
+    def fetch_digitized_arrays(
+        self,
+        *,
+        transfer_format: Literal["auto", "ascii", "real32"] = "auto",
+    ) -> tuple[ArrayMeasurement, ArrayMeasurement]:
+        """Fetch voltage and current from one ``configure_digitize("both")`` acquisition.
+
+        Returns ``(voltage, current)`` sharing the same interval and offset.
+        """
+        self._require_digitizing()
+        if self._digitize_function != "both":
+            raise DriverPreconditionError(
+                "fetch_digitized_arrays requires configure_digitize(function='both')"
+            )
+        self._acquisition.require(AcquisitionState.COMPLETE, AcquisitionState.FETCHED)
+        timing = self._digitize_timing
+        if timing is None:
+            raise DriverPreconditionError("cannot fetch digitizer without verified timing")
+        results: list[ArrayMeasurement] = []
+        try:
+            if not self._query("FORM?").strip().upper().startswith("ASC"):
+                raise DriverOperationUncertainError("digitizer transfer format changed unexpectedly")
+            for scpi_function, unit in (("VOLT", "V"), ("CURR", "A")):
+                values, data_format, payload_hash = self._transfer_digitize_array(
+                    scpi_function, timing, transfer_format
+                )
+                results.append(
+                    ArrayMeasurement(
+                        channel=self.channel,
+                        values=values,
+                        unit=unit,  # type: ignore[arg-type]
+                        format=data_format,
+                        interval_s=self._digitize_interval_s,
+                        offset_points=self._digitize_offset_points,
+                        raw_sha256=payload_hash,
+                    )
+                )
+            self._restore_digitize_format()
+        except Exception:
+            self._acquisition.unknown()
+            raise
+        self._acquisition.fetched()
+        self._driver._end_digitize(self.channel)
+        return results[0], results[1]
+
     def fetch_digitized_array(
         self,
         function: Literal["voltage", "current"] | None = None,
@@ -4653,6 +4751,15 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 "fetch_digitized_array requires configure_digitize to run first, or an explicit function"
             )
         self._acquisition.require(AcquisitionState.COMPLETE, AcquisitionState.FETCHED)
+        if self._digitize_function == "both":
+            if resolved not in {"voltage", "current"}:
+                raise DriverArgumentValueError(
+                    "both functions were configured: use fetch_digitized_arrays()"
+                )
+            raise DriverArgumentValueError(
+                "both functions were configured: use fetch_digitized_arrays() "
+                "so voltage and current come from one acquisition"
+            )
         if resolved != self._digitize_function:
             raise DriverArgumentValueError(
                 f"cannot fetch {resolved!r}: only {self._digitize_function!r} was configured"
@@ -4661,41 +4768,10 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         timing = self._digitize_timing
         if timing is None:
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
-        if transfer_format not in {"auto", "ascii", "real32"}:
-            raise DriverArgumentValueError(f"unknown waveform transfer format {transfer_format!r}")
-        real32 = transfer_format == "real32" or (
-            transfer_format == "auto" and timing.points >= 4096
-        )
-        payload_hash: str | None = None
-        data_format: Literal["ascii", "real"] = "ascii"
         try:
-            if not self._query("FORM?").strip().upper().startswith("ASC"):
-                raise DriverOperationUncertainError("digitizer transfer format changed unexpectedly")
-            if real32:
-                previous_border = self._query("FORM:BORD?").strip().upper()
-                if previous_border not in {"SWAP", "NORM"}:
-                    raise DriverMalformedResponseError(
-                        f"unsupported instrument byte order {previous_border!r}"
-                    )
-                self._write("FORM:BORD SWAP")
-                self._write("FORM REAL")
-                try:
-                    if not self._query("FORM?").strip().upper().startswith("REAL"):
-                        raise DriverOperationUncertainError("instrument rejected REAL32 array format")
-                    raw_bytes = self._driver._query_binary_scpi(
-                        f"FETC:ARR:{scpi_function}? {self._chan}",
-                        max_bytes=4 * timing.points,
-                    )
-                finally:
-                    # Always restore ASCII before ordinary text queries.
-                    self._write("FORM ASC")
-                    self._write(f"FORM:BORD {previous_border}")
-                values = parse_digitize_real32(raw_bytes, expected_points=timing.points)
-                payload_hash = hashlib.sha256(raw_bytes).hexdigest()
-                data_format = "real"
-            else:
-                raw = self._query(f"FETC:ARR:{scpi_function}? {self._chan}")
-                values = parse_digitize_ascii(raw, expected_points=timing.points)
+            values, data_format, payload_hash = self._transfer_digitize_array(
+                scpi_function, timing, transfer_format
+            )
             self._restore_digitize_format()
         except Exception:
             self._acquisition.unknown()
