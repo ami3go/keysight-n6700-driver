@@ -44,10 +44,13 @@ from .channel import BaseChannel, ElectronicLoadChannel, PowerSupplyChannel, SMU
 from .configuration import ConfigurationMixin
 from .exceptions import (
     OPERATOR_ACTION_REQUIRED,
+    RETRY_ALLOWED,
     DriverArgumentValueError,
     DriverCommandRejectedError,
     DriverConfigurationError,
+    DriverDeviceBusyError,
     DriverError,
+    DriverIdentityError,
     DriverMalformedResponseError,
     DriverOperationUncertainError,
     DriverPreconditionError,
@@ -194,6 +197,36 @@ def _connection_info_dict(info: ConnectionInfo) -> dict[str, Any]:
         "timeout_s": info.timeout_s,
         "state": SUPPORT_STATE_PROJECTION[info.state],
     }
+
+
+def _refuse_scpi_error_identity(identity: Mapping[str, str]) -> None:
+    """Report an ``*IDN?`` answered with a SCPI error tuple as that error, never as an identity.
+
+    A reply such as ``-380,"Simulator busy"`` splits into a numeric "manufacturer" and a quoted "model". The
+    virtual N6700 sends it to a second client while another one owns it; that refusal is transient, so it is a
+    retryable busy error. A physical N6700 accepts up to six simultaneous LAN connections (N6705C User's Guide,
+    "Using Sockets") and does not answer this way. Any other error tuple is an identity failure that names it.
+    """
+    raw_code = identity["manufacturer"].strip()
+    if not raw_code.lstrip("+-").isdigit():
+        return
+    code = int(raw_code)
+    text = identity["model"].strip().strip('"')
+    scpi_error = {"scpi_error": [code, text]}
+    if "busy" in text.lower():
+        raise DriverDeviceBusyError(
+            f"instrument answered *IDN? with SCPI error {code},{text!r}: it is serving another client",
+            code="LPDS-DEV-007",
+            retryable=True,
+            recovery_action=RETRY_ALLOWED,
+            details=scpi_error,
+        )
+    raise DriverIdentityError(
+        f"instrument answered *IDN? with SCPI error {code},{text!r} instead of an identity",
+        code="LPDS-DEV-003",
+        recovery_action=OPERATOR_ACTION_REQUIRED,
+        details=scpi_error,
+    )
 
 
 class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
@@ -413,6 +446,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 owned_sink.close()
 
     def _validate_identity(self, identity: Mapping[str, str]) -> None:
+        _refuse_scpi_error_identity(identity)
         manufacturer = " ".join(identity["manufacturer"].upper().split())
         if manufacturer not in SUPPORTED_MANUFACTURERS:
             raise DriverCommandRejectedError(
