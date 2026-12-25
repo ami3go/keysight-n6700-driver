@@ -281,6 +281,13 @@ class KeysightN6700Library:
         replace: Any = False,
     ) -> str:
         """Connect using ``visa``, ``usb``, ``ethernet``/``socket``, or ``simulated``."""
+        # Robot passes explicit ports as strings. Leave range and type checks to the driver.
+        if str(connection_type).strip().lower() in {"ethernet", "socket", "tcp", "tcpip"} and isinstance(port, str):
+            digits = port.strip()
+            if digits.isascii() and digits.isdecimal():
+                significant = digits.lstrip("0") or "0"
+                if len(significant) <= 5:
+                    port = int(significant)
         info = self._driver.connect(
             resource or None,
             alias=str(alias),
