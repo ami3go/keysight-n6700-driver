@@ -48,9 +48,8 @@ absolute path of the file it wrote.
 Import an explicit document with `mode="merge"`, into a driver that still has
 the default configuration (a new one, or after `reset_driver_configuration()`),
 to get the same effective configuration back. The merge does not restore
-defaults over settings the target has already changed. A setting that is
-missing from the effective document is not listed, so the merge gives it its
-default value.
+defaults over settings the target has already changed. A setting that the
+effective document omits is not listed; it has its default value either way.
 
 Any other `scope` raises `DriverConfigurationError` (`LPDS-CFG-006`). Settings
 fixed by constructor arguments, such as `N6700(audit_log_path=...)`, are not
@@ -62,6 +61,26 @@ Package default → config file → constructor arguments → explicit call-time
 arguments. There are no approved environment-variable overrides yet (LPDS-014
 §9's third tier); that tier is skipped rather than faked until a real need
 for one is documented.
+
+## Applying a configuration
+
+Each time a configuration is applied (`import_driver_configuration(...,
+apply=True)`, `load_driver_configuration(..., apply=True)` or
+`reset_driver_configuration()`), the driver recomputes its session timeout,
+shutdown on disconnect, strict error checking and audit log path from the
+configuration document:
+
+- A setting the document omits takes the packaged default, not the value that
+  was in effect before. `get_driver_configuration()` still returns the document
+  as imported, without the defaults filled in.
+- With `mode="merge"`, the document is the current one with the imported keys
+  laid over it, so a key the import omits keeps its configured value.
+- `set_strict_error_checking()` and `set_auto_shutdown_on_disconnect()` change
+  the running driver, not the document. Applying any configuration, including a
+  merge of an unrelated key, replaces what they set; call them again afterwards.
+- `N6700(audit_log_path=...)` keeps overriding the document.
+- If the driver refuses a value, the previous document and settings stay in
+  effect.
 
 ## Fields
 

@@ -83,6 +83,13 @@ class ConfigurationMixin:
         if callable(callback):
             callback()
 
+    def _settings_with_defaults(self) -> dict[str, Any]:
+        """Return the document's settings with the packaged default for each omitted one."""
+        settings: dict[str, Any] = _deep_merge(
+            _read_resource(_DEFAULT_RESOURCE), self._configuration
+        )["settings"]
+        return settings
+
     def get_driver_configuration_schema(self) -> dict[str, Any]:
         return _read_resource(_SCHEMA_RESOURCE)
 
@@ -157,12 +164,18 @@ class ConfigurationMixin:
                 f"configuration failed validation: {result['errors']}", code="LPDS-CFG-002"
             )
         if apply:
+            previous = self._configuration
             self._configuration = (
                 copy.deepcopy(document)
                 if mode == "replace"
                 else _deep_merge(self._configuration, document)
             )
-            self._notify_configuration_applied()
+            try:
+                self._notify_configuration_applied()
+            except Exception:
+                # Refused: keep the document that matches the settings in effect.
+                self._configuration = previous
+                raise
         return result
 
     def export_driver_configuration(

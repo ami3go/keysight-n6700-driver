@@ -272,24 +272,23 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._apply_configuration()
 
     def _apply_configuration(self) -> None:
-        configuration = getattr(self, "_configuration", {})
-        settings = configuration.get("settings", {}) if isinstance(configuration, dict) else {}
-        safety = settings.get("safety", {}) if isinstance(settings, dict) else {}
-        timeouts = settings.get("timeouts", {}) if isinstance(settings, dict) else {}
-        logging_settings = settings.get("logging", {}) if isinstance(settings, dict) else {}
-        self._auto_shutdown_on_disconnect = bool(
-            safety.get("auto_shutdown_on_disconnect", self._auto_shutdown_on_disconnect)
+        """Recompute every configured setting from the configuration document.
+
+        A setting the document omits takes the packaged default, never the
+        value that happened to be in effect before.
+        """
+        settings = self._settings_with_defaults()
+        # The only value that can still be refused here, so check it before changing anything.
+        timeout_s = require_number(
+            "communication_timeout_s", settings["timeouts"]["communication_timeout_s"], minimum=1e-9
         )
-        self._strict_error_checking = bool(
-            safety.get("strict_error_checking", self._strict_error_checking)
-        )
-        timeout = timeouts.get("communication_timeout_s")
-        if timeout is not None:
-            self._default_timeout_s = require_number("communication_timeout_s", timeout, minimum=1e-9)
-        path = logging_settings.get("audit_log_path")
+        self._default_timeout_s = timeout_s
+        self._auto_shutdown_on_disconnect = bool(settings["safety"]["auto_shutdown_on_disconnect"])
+        self._strict_error_checking = bool(settings["safety"]["strict_error_checking"])
         if not self._audit_log_path_explicitly_set:
             # Configuration is the source of truth unless the constructor named a path;
             # a missing or empty value clears a previously configured path.
+            path = settings["logging"]["audit_log_path"]
             self.audit_log_path = Path(path) if path else None
 
     def _begin_digitize(self, channel: int, alias: str | None = None) -> None:
