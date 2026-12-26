@@ -139,11 +139,26 @@ class ConnectionInfo:
     state: SessionState
 
 
+def _nothing_to_release() -> None:
+    pass
+
+
+@dataclass(frozen=True)
+class TransportBuild:
+    """An unopened transport plus the host resources its session owns."""
+
+    transport: Transport
+    tracer: Tracer | None = None
+    release: Callable[[], None] = _nothing_to_release
+    """Free host resources (e.g. a trace file); called once the session is gone."""
+
+
 @dataclass
 class _AliasEntry:
     session: ScpiSession
     resource: str
     lock: threading.RLock  # shared by successive sessions of one alias
+    release: Callable[[], None]
     state: SessionState = SessionState.DISCONNECTED
     io_timeout_s: float | None = None
     depth: int = 0
@@ -181,11 +196,13 @@ class BaseInstrument:
 
     def _build_transport(
         self, *, alias: str, resource: str, connection_type: str, **options: Any
-    ) -> Transport:
-        raise NotImplementedError
+    ) -> TransportBuild:
+        """Validate the arguments and build an unopened transport.
 
-    def _get_tracer(self, alias: str) -> Tracer | None:
-        return None
+        Runs while a session being replaced is still live, so it must not
+        perform instrument I/O or touch state belonging to ``alias``.
+        """
+        raise NotImplementedError
 
     def _validate_identity(self, identity: Mapping[str, str]) -> None:
         pass
@@ -248,29 +265,37 @@ class BaseInstrument:
         with self._alias_lock(key):
             if not replace:
                 self._require_alias_free(key)
-            previous = self._aliases.get(key)
-            if previous is not None:
-                # A lease check outside the session's operation lock can race
-                # a new acquisition; validate and tear down the same old
-                # session while its lock is held.
-                self._require_session_replacement_allowed(key, previous.session)
-                self._disconnect_session(key, raise_on_error=False)
-
-            transport = self._build_transport(
+            # Build everything that can reject the arguments before touching a
+            # session being replaced: a typo must not switch its outputs off.
+            build = self._build_transport(
                 alias=key, resource=resource, connection_type=connection_type, **options
             )
-            with translated(operation="connect"):
-                client = ScpiClient(transport, timeout_s=timeout_s)
-                session = ScpiSession(
-                    key,
-                    client,
-                    communication_timeout_s=timeout_s,
-                    tracer=self._get_tracer(key),
-                )
+            try:
+                with translated(operation="connect"):
+                    client = ScpiClient(build.transport, timeout_s=timeout_s)
+                    session = ScpiSession(
+                        key,
+                        client,
+                        communication_timeout_s=timeout_s,
+                        tracer=build.tracer,
+                    )
+                previous = self._aliases.get(key)
+                if previous is not None:
+                    # A lease check outside the session's operation lock can race
+                    # a new acquisition; validate and tear down the same old
+                    # session while its lock is held.
+                    self._require_session_replacement_allowed(key, previous.session)
+                    self._disconnect_session(key, raise_on_error=False)
+            except BaseException:
+                with suppress(Exception):
+                    build.release()
+                raise
+
             entry = _AliasEntry(
                 session=session,
                 resource=resource,
                 lock=self._alias_lock(key),
+                release=build.release,
                 state=SessionState.CONNECTING,
                 io_timeout_s=timeout_s,
             )
@@ -292,6 +317,8 @@ class BaseInstrument:
                 self._unpublish(key)
                 with suppress(Exception):
                     self._on_disconnected(key)
+                with suppress(Exception):
+                    entry.release()
                 raise
 
     def _unpublish(self, key: str) -> None:
@@ -348,6 +375,8 @@ class BaseInstrument:
                 self._unpublish(key)
                 with suppress(Exception):
                     self._on_disconnected(key)
+                with suppress(Exception):
+                    entry.release()
 
         if failure is not None and raise_on_error:
             if isinstance(failure, Exception):
