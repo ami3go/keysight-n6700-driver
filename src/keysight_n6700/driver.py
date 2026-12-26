@@ -235,6 +235,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def __init__(self, audit_log_path: str | Path | None = None) -> None:
         super().__init__(_DRIVER_METADATA)
         self._discovery: dict[str, _AliasDiscovery] = {}
+        self._audit_log_path_explicitly_set = audit_log_path is not None
         self.audit_log_path = Path(audit_log_path) if audit_log_path else None
         self._auto_shutdown_on_disconnect = True
         self._strict_error_checking = True
@@ -261,8 +262,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         if timeout is not None:
             self._default_timeout_s = require_number("communication_timeout_s", timeout, minimum=1e-9)
         path = logging_settings.get("audit_log_path")
-        if path and self.audit_log_path is None:
-            self.audit_log_path = Path(path)
+        if not self._audit_log_path_explicitly_set:
+            # Configuration is the source of truth unless the constructor named a path;
+            # a missing or empty value clears a previously configured path.
+            self.audit_log_path = Path(path) if path else None
 
     def _begin_digitize(self, channel: int, alias: str | None = None) -> None:
         key = self._resolve_alias(alias)
