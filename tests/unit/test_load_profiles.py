@@ -161,6 +161,8 @@ def test_cp_refuses_when_voltage_on_level_allows_excess_current(bench) -> None:
 
 def test_cr_bound_is_voltage_range_over_minimum_resistance(bench) -> None:
     bench.load(LOAD).set_load_mode("cr")
+    # The mode switch reset the range; use the one read from a real N6791A.
+    _sim(bench).channels[LOAD].voltage_range = 61.2
 
     config = bench.configure_load_list(
         LOAD, "cr", [200.0, 400.0], 0.01, minimum_level=122.4, maximum_level=500.0,

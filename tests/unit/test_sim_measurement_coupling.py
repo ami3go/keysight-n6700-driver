@@ -109,6 +109,7 @@ def test_a_coupling_error_is_a_scpi_error_and_never_an_invented_value():
     inst.set_coupling(ResistorCoupling())
     setup(inst)
     inst.execute("FUNC POW,(@2)")
+    inst.execute("OUTP ON,(@2)")                                 # the mode switch turned the input off
     assert inst.execute("MEAS:VOLT? (@1)") == ""
     assert inst.execute("MEAS:CURR? (@2)") == ""
     errors = drain(inst)

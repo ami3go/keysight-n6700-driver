@@ -6,8 +6,8 @@ import hashlib
 import logging
 import math
 import threading
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from time import monotonic, sleep
 from typing import ClassVar, Literal, NamedTuple, Protocol, TypeVar
 
@@ -24,6 +24,7 @@ from .exceptions import (
     DriverMalformedResponseError,
     DriverOperationUncertainError,
     DriverPreconditionError,
+    DriverResourceError,
     DriverTimeoutError,
     DriverUnsafeOperationError,
     DriverUnsupportedOperationError,
@@ -347,6 +348,23 @@ class _ProfileCodec:
             raise DriverOperationUncertainError(f"{name} readback mismatch")
 
 
+@contextmanager
+def forget_profiles_after(forget: Callable[[], None]) -> Iterator[None]:
+    """Run ``forget`` once a settings-erasing command may have reached the instrument.
+
+    That includes a rejected command: the queued error can be older than it.
+    A refusal raised before anything is sent leaves the cached profile alone.
+    """
+    try:
+        yield
+    except (DriverResourceError, DriverPreconditionError):
+        raise
+    except BaseException:
+        forget()
+        raise
+    forget()
+
+
 class BaseChannel:
     """Safe common operations shared by all module types."""
 
@@ -362,6 +380,12 @@ class BaseChannel:
     def _invalidate_discovery(self) -> None:
         """Revoke stale channel handles on rediscovery/disconnect."""
         self._discovery_valid = False
+
+    def _forget_profile(self, *, reset: bool = False) -> None:
+        """Drop the cached LIST/ARB/STEP profile the instrument no longer holds.
+
+        ``reset`` also returns the cached trigger source to its ``*RST`` value.
+        """
 
     def _assert_discovery_valid(self) -> None:
         if not getattr(self, "_discovery_valid", True):
@@ -568,6 +592,19 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._transient_generation += 1
             self._transient_config = None
             self._transient_state = "unknown"
+
+    def _forget_profile(self, *, reset: bool = False) -> None:
+        with self._transient_lock:
+            if reset:
+                self._transient_trigger_source = "bus"
+            if self._transient_config is None:
+                return
+            self._invalidate_transient_tokens()
+            self._transient_config = None
+            self._transient_mode = "fixed"
+            self._transient_state = "unknown"
+            self._transient_continuous = False
+            self._transient_triggered_at = None
 
     def output_on(self) -> None:
         self.set_output(True)
@@ -2793,6 +2830,12 @@ class SMUChannel(PowerSupplyChannel):
             raise DriverUnsupportedOperationError(f"channel {self.channel} is not an SMU")
 
     def set_smu_mode(self, mode: Literal["voltage", "current"]) -> None:
+        """Select voltage or current priority.
+
+        Changing the mode turns the output off and returns the output settings
+        to their ``*RST`` values, so a configured LIST/ARB/STEP profile must be
+        configured again. Program setpoints and limits after this call.
+        """
         self._require_smu()
         if mode not in {"voltage", "current"}:
             raise DriverUnsupportedValueError(f"invalid SMU mode {mode!r}", code="LPDS-ARG-015")
@@ -2801,7 +2844,15 @@ class SMUChannel(PowerSupplyChannel):
                 f"{self.capabilities.model} does not support selectable voltage/current priority"
             )
         scpi_mode = "VOLT" if mode == "voltage" else "CURR"
-        self._write(f"FUNC {scpi_mode},{self._chan}")
+        with self._transient_lock:
+            config = self._transient_config
+            # A source profile is only accepted in its own priority mode, so
+            # selecting that mode again is not a switch.
+            if config is not None and config.quantity == mode:
+                self._write(f"FUNC {scpi_mode},{self._chan}")
+                return
+            with forget_profiles_after(self._forget_profile):
+                self._write(f"FUNC {scpi_mode},{self._chan}")
 
     def get_smu_mode(self) -> Literal["voltage", "current"]:
         self._require_smu()
@@ -2998,6 +3049,17 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             self._profile_config = None
             self._profile_state = "unknown"
 
+    def _forget_profile(self, *, reset: bool = False) -> None:
+        with self._profile_lock:
+            if reset:
+                self._profile_trigger_source = "bus"
+            if self._profile_config is None:
+                return
+            self._profile_generation += 1
+            self._profile_config = None
+            self._profile_state = "unknown"
+            self._profile_triggered_at = None
+
     @property
     def digitize_status(self) -> AcquisitionSnapshot:
         """Conservative driver-observed state of this channel's latest capture."""
@@ -3051,6 +3113,12 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self.set_input(enabled)
 
     def set_load_mode(self, mode: Literal["cc", "cv", "cr", "cp"]) -> None:
+        """Select the load's priority mode.
+
+        Changing the mode turns an N679xA input off and returns its settings to
+        their ``*RST`` values, so a configured LIST/ARB profile must be
+        configured again. Program levels and limits after this call.
+        """
         self._require_verified_or_sim()
         if mode not in self._MODE_TO_SCPI:
             raise DriverUnsupportedValueError(
@@ -3058,8 +3126,17 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             )
         if self._is_sim:
             self._write(f"SIM:LOAD:MODE {mode.upper()},{self._chan}")
-        else:
-            self._write(f"FUNC {self._MODE_TO_SCPI[mode]},{self._chan}")
+            return
+        command = f"FUNC {self._MODE_TO_SCPI[mode]},{self._chan}"
+        with self._profile_lock:
+            config = self._profile_config
+            # A profile is only accepted in its own priority mode, so
+            # selecting that mode again is not a switch.
+            if config is not None and config.mode == mode:
+                self._write(command)
+                return
+            with forget_profiles_after(self._forget_profile):
+                self._write(command)
 
     def get_load_mode(self) -> Literal["cc", "cv", "cr", "cp"]:
         self._require_verified_or_sim()

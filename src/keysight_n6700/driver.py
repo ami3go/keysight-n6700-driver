@@ -41,7 +41,13 @@ from .base import (
     TransportBuild,
 )
 from .capability_model import CapabilityDiscoveryMixin, capability
-from .channel import BaseChannel, ElectronicLoadChannel, PowerSupplyChannel, SMUChannel
+from .channel import (
+    BaseChannel,
+    ElectronicLoadChannel,
+    PowerSupplyChannel,
+    SMUChannel,
+    forget_profiles_after,
+)
 from .configuration import ConfigurationMixin
 from .exceptions import (
     OPERATOR_ACTION_REQUIRED,
@@ -922,13 +928,25 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         return {"alias": self._resolve_alias(alias), "reset": True}
 
     def reset(self, alias: str | None = None) -> None:
-        self.write_checked("*RST", alias=alias, operation="reset")
+        """Send ``*RST``; every configured LIST/ARB/STEP profile must be configured again."""
+        key = self._resolve_alias(alias)
+        with forget_profiles_after(lambda: self._forget_profiles(key)):
+            self.write_checked("*RST", alias=key, operation="reset")
+
+    def _forget_profiles(self, key: str) -> None:
+        discovery = self._discovery.get(key)
+        if discovery is not None:
+            for channel in list(discovery.channels.values()):
+                channel._forget_profile(reset=True)
 
     def clear_status(self, alias: str | None = None) -> None:
         self._write("*CLS", alias=alias, operation="clear_status")
 
     def self_test(self, alias: str | None = None) -> SelfTestResult:
-        response = self._query("*TST?", alias=alias, operation="self_test")
+        # "*TST? also forces an *RST command" (Programmer's Reference).
+        key = self._resolve_alias(alias)
+        with forget_profiles_after(lambda: self._forget_profiles(key)):
+            response = self._query("*TST?", alias=key, operation="self_test")
         if "," in response:
             code_s, message = response.split(",", 1)
         else:

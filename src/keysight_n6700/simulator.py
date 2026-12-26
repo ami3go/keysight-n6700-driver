@@ -227,6 +227,26 @@ class _ChannelState:
         return self.model == "SIM_LOAD"
 
 
+#: Output/load settings that ``*RST`` and a priority-mode switch return to their power-on values.
+_OUTPUT_SETTINGS = (
+    "voltage", "current", "voltage_limit", "voltage_range", "current_range", "remote_ovp",
+    "ocp", "ocp_delay_s", "output_rise_delay_s", "output_fall_delay_s", "smu_mode",
+    "smu_off_mode", "load_mode", "load_current", "load_voltage", "load_resistance", "load_power",
+    "resistance", "power", "load_current_limit", "voltage_slew_v_per_s", "current_slew_a_per_s",
+    "voltage_mode", "current_mode", "resistance_mode", "power_mode", "voltage_triggered",
+    "current_triggered", "resistance_triggered", "power_triggered", "resistance_range",
+    "power_range", "voltage_on_level", "step_trigger_output", "voltage_list", "current_list",
+    "resistance_list", "power_list", "dwell_list", "list_bost", "list_eost", "list_count",
+    "list_step", "list_terminate_last", "arb_type", "arb_shape", "arb_values", "arb_count",
+    "arb_terminate_last", "sequence_steps", "sequence_count", "sequence_terminate_last",
+)
+#: Measurement and trigger settings that only ``*RST`` resets.
+_RESET_ONLY_SETTINGS = (
+    "sweep_points", "sweep_interval_s", "sweep_offset_points", "sweep_resolution",
+    "transient_trigger_source", "arb_trigger_source",
+)
+
+
 class SimN6700Instrument:
     """Small simulator with SCPI header-path and model-applicability checks."""
 
@@ -257,6 +277,8 @@ class SimN6700Instrument:
                 state.max_voltage = 60.0
                 state.max_current = 20.0 if state.model == "N6791A" else 40.0
                 state.load_current_limit = state.max_current
+                state.voltage_range = state.max_voltage
+                state.current_range = state.max_current
                 state.rated_power_w = 100.0 if state.model == "N6791A" else 200.0
             elif state.model.startswith("N67"):
                 # A module's electrical capability must not inherit the
@@ -272,6 +294,12 @@ class SimN6700Instrument:
                 state.current_limit = 5.0
                 state.ovp = maximum_voltage + 5.0
             self.channels[channel] = state
+        self._power_on = {
+            channel: copy.deepcopy(
+                {name: getattr(state, name) for name in _OUTPUT_SETTINGS + _RESET_ONLY_SETTINGS}
+            )
+            for channel, state in self.channels.items()
+        }
         self.errors: list[tuple[int, str]] = []
         self.remote_state = "LOC"
         self.watchdog_enabled = False
@@ -432,13 +460,51 @@ class SimN6700Instrument:
     def _active_mode(cls, st: _ChannelState) -> str:
         return str(getattr(st, cls._MODE_ATTRIBUTES[st.transient_active_quantity]))
 
+    def _reset_output(self, channel: int) -> None:
+        """Turn one output/load input off and return its settings to their ``*RST`` values."""
+        st = self.channels[channel]
+        power_on = self._power_on[channel]
+        st.enabled = False
+        for name in _OUTPUT_SETTINGS:
+            setattr(st, name, copy.deepcopy(power_on[name]))
+        st.current_limit = st.max_current
+        st.transient_continuous = False
+        st.transient_state = "idle"
+        st.abort_polls_left = 0
+        st.operation_status &= ~(16 | 64)
+
+    def _reset_channel(self, channel: int) -> None:
+        """``*RST`` for one channel."""
+        self._reset_output(channel)
+        st = self.channels[channel]
+        for name in _RESET_ONLY_SETTINGS:
+            setattr(st, name, self._power_on[channel][name])
+        st.protection_active = False
+        st.questionable_status = 0
+        st.operation_status &= ~(8 | 32)
+        st.acquisition_state = "idle"
+        st.completed_generation = None
+
+    def _select_priority(self, channel: int, attribute: str, mode: str) -> None:
+        """Switch priority mode; a real change resets the output, a repeat does nothing.
+
+        A latched protection trip and the measurement settings survive the
+        switch: the manual mentions only the output and its settings.
+        """
+        st = self.channels[channel]
+        if getattr(st, attribute) == mode:
+            return
+        if st.is_smu or st.is_real_load:
+            self._reset_output(channel)
+        setattr(st, attribute, mode)
+
     def _initiate_transient(self, st: _ChannelState) -> None:
         for quantity, attribute in self._MODE_ATTRIBUTES.items():
             if getattr(st, attribute) != "FIX":
                 st.transient_active_quantity = quantity
                 break
         else:
-            self._push_error(-230, "No source LIST/ARB/STEP selected")
+            self._push_error(309, "Cannot initiate, voltage and current in fixed mode")
             return
         mode = self._active_mode(st)
         st.transient_generation += 1
@@ -947,23 +1013,9 @@ class SimN6700Instrument:
             self.errors.clear()
             return None
         if upper == "*RST":
-            for st in self.channels.values():
-                st.enabled = False
-                st.voltage = 0.0
-                st.current = 0.0
-                st.current_limit = st.max_current
-                st.protection_active = False
-                st.questionable_status = 0
-                st.smu_mode = "VOLT"
-                st.smu_off_mode = "HIGHZ"
-                st.operation_status &= ~(8 | 32)
-                st.acquisition_state = "idle"
-                st.completed_generation = None
-                st.voltage_mode = "FIX"
-                st.current_mode = "FIX"
-                st.transient_continuous = False
-                st.transient_state = "idle"
-                st.operation_status &= ~(16 | 64)
+            for channel in self.channels:
+                self._reset_channel(channel)
+            self.global_arb_trigger_source = "IMM"
             return None
         if upper == "*OPC?":
             return "1"
@@ -1133,16 +1185,18 @@ class SimN6700Instrument:
             for channel in self._channels_from_command(norm):
                 state = self.channels[channel]
                 if state.is_smu and argument in {"VOLT", "VOLTAGE", "CURR", "CURRENT"}:
-                    state.smu_mode = "CURR" if argument.startswith("CURR") else "VOLT"
+                    self._select_priority(
+                        channel, "smu_mode", "CURR" if argument.startswith("CURR") else "VOLT"
+                    )
                 elif state.is_real_load or state.is_sim_load:
                     if argument.startswith("CURR"):
-                        state.load_mode = "CURR"
+                        self._select_priority(channel, "load_mode", "CURR")
                     elif argument.startswith("VOLT"):
-                        state.load_mode = "VOLT"
+                        self._select_priority(channel, "load_mode", "VOLT")
                     elif argument.startswith("RES"):
-                        state.load_mode = "RES"
+                        self._select_priority(channel, "load_mode", "RES")
                     elif argument.startswith("POW"):
-                        state.load_mode = "POW"
+                        self._select_priority(channel, "load_mode", "POW")
                     else:
                         self._push_error(-222, f"Invalid FUNC: {argument}")
                 else:
