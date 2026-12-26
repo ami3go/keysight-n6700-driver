@@ -25,6 +25,10 @@ Configure One Channel
   error queue afterward and fail the keyword if the instrument reported one.
   `strict_errors=False` turns off only this extra check: the driver still
   verifies its own typed writes (`settings.safety.strict_error_checking`).
+- `Configure N6700 Power Supply Channel` with `output=True` enables the output
+  only after the error queue is read back empty, whatever `strict_errors` says.
+  A rejected setting leaves an OFF output OFF, but does not switch off an
+  output that was already ON.
 - The adapter has no device logic: every keyword is a thin translation of a
   `keysight_n6700.N6700` public method — see
   [`adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py`](../adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py)

@@ -265,6 +265,26 @@ class KeysightN6700Library:
         if self.strict_errors:
             self._driver.check_errors(alias=alias)
 
+    @not_keyword
+    def _enable_output_or_switch_off(self, channel: int, alias: str | None) -> None:
+        """Enable through the verified path; on any failure attempt output-off and re-raise."""
+        try:
+            self._driver.enable_output(channel, alias=alias)
+            self._post_write(alias)
+        except BaseException as primary:
+            try:
+                self._driver.disable_output(channel, alias=alias)
+                outcome = f"channel {channel} output verified OFF after the failed enable"
+            except Exception as cleanup_error:
+                outcome = (
+                    f"channel {channel} output may still be ON: switching it off after the "
+                    f"failed enable also failed: {type(cleanup_error).__name__}: {cleanup_error}"
+                )
+            logger.warn(outcome)
+            if hasattr(primary, "add_note"):  # Python 3.11+
+                primary.add_note(outcome)
+            raise
+
     # -- connection -----------------------------------------------------------
 
     @keyword("Connect To N6700")
@@ -1073,24 +1093,41 @@ class KeysightN6700Library:
         ocp: Any | None = None,
         alias: str | None = None,
     ) -> dict[str, Any]:
-        """Configure voltage/current/protection and optionally enable output."""
+        """Configure voltage/current/protection and optionally enable output.
+
+        The output is enabled last, after the SCPI error queue has been read
+        back empty (whatever ``strict_errors`` says), and its state is
+        verified. If enabling fails, the keyword attempts to switch the output
+        off. With ``output=False`` the output is switched off first.
+
+        A rejected setting does not switch off an output that was already ON.
+        """
         ch_num = _as_channel(channel)
-        ch = self._driver.power_supply(ch_num, alias=alias)
         voltage_v = _as_float(voltage, name="voltage")
         current_a = _as_float(current_limit, name="current_limit")
+        ovp_v = _as_float(ovp, name="ovp") if ovp is not None and str(ovp).strip() != "" else None
+        ocp_enabled = _as_bool(ocp, name="ocp") if ocp is not None and str(ocp).strip() != "" else None
+        output_enabled = _as_bool(output, name="output")
+
+        ch = self._driver.power_supply(ch_num, alias=alias)
+        if not output_enabled:
+            self._driver.disable_output(ch_num, alias=alias)
+        # OVP goes first so it covers the new voltage, except when lowering the
+        # voltage of a live output, where a lower OVP would trip at the old one.
+        ovp_last = ovp_v is not None and ch.get_voltage_setpoint() > voltage_v
+        if ovp_v is not None and not ovp_last:
+            ch.set_ovp(ovp_v)
         ch.set_voltage_setpoint(voltage_v)
         ch.set_current_limit(current_a)
-        ovp_v = None
-        if ovp is not None and str(ovp).strip() != "":
-            ovp_v = _as_float(ovp, name="ovp")
+        if ovp_v is not None and ovp_last:
             ch.set_ovp(ovp_v)
-        ocp_enabled = None
-        if ocp is not None and str(ocp).strip() != "":
-            ocp_enabled = _as_bool(ocp, name="ocp")
+        if ocp_enabled is not None:
             ch.set_ocp(ocp_enabled)
-        output_enabled = _as_bool(output, name="output")
-        ch.set_output(output_enabled)
-        self._post_write(alias)
+        if output_enabled:
+            self._driver.check_errors(alias=alias)
+            self._enable_output_or_switch_off(ch_num, alias)
+        else:
+            self._post_write(alias)
         return {
             "channel": ch_num,
             "voltage_V": voltage_v,
