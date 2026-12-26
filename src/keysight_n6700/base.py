@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, TypeVar
@@ -139,14 +139,29 @@ class ConnectionInfo:
     state: SessionState
 
 
+def _nothing_to_release() -> None:
+    pass
+
+
+@dataclass(frozen=True)
+class TransportBuild:
+    """An unopened transport plus the host resources its session owns."""
+
+    transport: Transport
+    tracer: Tracer | None = None
+    release: Callable[[], None] = _nothing_to_release
+    """Free host resources (e.g. a trace file); called once the session is gone."""
+
+
 @dataclass
 class _AliasEntry:
     session: ScpiSession
     resource: str
+    lock: threading.RLock  # shared by successive sessions of one alias
+    release: Callable[[], None]
     state: SessionState = SessionState.DISCONNECTED
     io_timeout_s: float | None = None
     depth: int = 0
-    lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 class BaseInstrument:
@@ -156,7 +171,11 @@ class BaseInstrument:
         self._metadata = metadata
         self._registry = SessionRegistry()
         self._aliases: dict[str, _AliasEntry] = {}
+        # Lock order: alias lock -> _registry_lock. The registry lock is a leaf
+        # guarding the alias maps only: never take an alias lock or perform
+        # instrument I/O while holding it, and never hold two alias locks.
         self._registry_lock = threading.RLock()
+        self._alias_locks: dict[str, threading.RLock] = {}
         super().__init__()
 
     @property
@@ -166,7 +185,7 @@ class BaseInstrument:
     # -- hooks a concrete driver overrides -----------------------------------
 
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
-        """Validate replacement while registry and old session operation locks are held."""
+        """Validate replacement while the alias operation lock is held."""
 
     def _on_terminal_transport_fault(self, alias: str, session: ScpiSession) -> None:
         """A terminal byte-transport fault invalidates driver-local resource ownership.
@@ -177,11 +196,13 @@ class BaseInstrument:
 
     def _build_transport(
         self, *, alias: str, resource: str, connection_type: str, **options: Any
-    ) -> Transport:
-        raise NotImplementedError
+    ) -> TransportBuild:
+        """Validate the arguments and build an unopened transport.
 
-    def _get_tracer(self, alias: str) -> Tracer | None:
-        return None
+        Runs while a session being replaced is still live, so it must not
+        perform instrument I/O or touch state belonging to ``alias``.
+        """
+        raise NotImplementedError
 
     def _validate_identity(self, identity: Mapping[str, str]) -> None:
         pass
@@ -198,6 +219,23 @@ class BaseInstrument:
     def _key(self, alias: str) -> str:
         with translated(operation="alias"):
             return normalize_alias(alias)
+
+    def _alias_lock(self, key: str) -> threading.RLock:
+        """The one lock for ``key``, shared by every session it ever names.
+
+        It outlives a replaced session, so it also serializes the gap in which
+        the old session is gone and the new one is not published yet.
+        """
+        with self._registry_lock:
+            return self._alias_locks.setdefault(key, threading.RLock())
+
+    def _require_alias_free(self, key: str) -> None:
+        with self._registry_lock:
+            if key in self._aliases:
+                raise DriverConnectionError(
+                    f"alias {key!r} is already connected; pass replace=True to reconnect",
+                    code="LPDS-CON-001",
+                )
 
     def _set_state(self, alias: str, new_state: SessionState) -> None:
         entry = self._aliases[alias]
@@ -221,57 +259,75 @@ class BaseInstrument:
         **options: Any,
     ) -> ScpiSession:
         key = self._key(alias)
-        with self._registry_lock:
-            if key in self._aliases and not replace:
-                raise DriverConnectionError(
-                    f"alias {key!r} is already connected; pass replace=True to reconnect",
-                    code="LPDS-CON-001",
-                )
-            if key in self._aliases:
-                previous = self._aliases[key]
-                # A lease check outside the session's operation lock can race
-                # a new acquisition; validate and tear down the same old
-                # session while its lock is held.
-                with previous.lock:
-                    self._require_session_replacement_allowed(key, previous.session)
-                    self._disconnect_session(key, raise_on_error=False)
-
-            transport = self._build_transport(
+        if not replace:
+            # Refuse at once rather than wait out a long operation on the alias.
+            self._require_alias_free(key)
+        with self._alias_lock(key):
+            if not replace:
+                self._require_alias_free(key)
+            # Build everything that can reject the arguments before touching a
+            # session being replaced: a typo must not switch its outputs off.
+            build = self._build_transport(
                 alias=key, resource=resource, connection_type=connection_type, **options
             )
-            with translated(operation="connect"):
-                client = ScpiClient(transport, timeout_s=timeout_s)
-                session = ScpiSession(
-                    key,
-                    client,
-                    communication_timeout_s=timeout_s,
-                    tracer=self._get_tracer(key),
-                )
+            try:
+                with translated(operation="connect"):
+                    client = ScpiClient(build.transport, timeout_s=timeout_s)
+                    session = ScpiSession(
+                        key,
+                        client,
+                        communication_timeout_s=timeout_s,
+                        tracer=build.tracer,
+                    )
+                previous = self._aliases.get(key)
+                if previous is not None:
+                    # A lease check outside the session's operation lock can race
+                    # a new acquisition; validate and tear down the same old
+                    # session while its lock is held.
+                    self._require_session_replacement_allowed(key, previous.session)
+                    self._disconnect_session(key, raise_on_error=False)
+            except BaseException:
+                with suppress(Exception):
+                    build.release()
+                raise
+
             entry = _AliasEntry(
                 session=session,
                 resource=resource,
+                lock=self._alias_lock(key),
+                release=build.release,
+                state=SessionState.CONNECTING,
                 io_timeout_s=timeout_s,
             )
-            self._aliases[key] = entry
-            self._set_state(key, SessionState.CONNECTING)
 
             try:
                 with translated(operation="connect"):
                     session.open(probe=probe, validate_identity=self._validate_from_core)
-                    self._registry.register(key, session, replace=True)
+                    # Publish only a verified session; the registry lock is
+                    # not held during the I/O above.
+                    with self._registry_lock:
+                        self._registry.register(key, session, replace=True)
+                        self._aliases[key] = entry
                 self._set_state(key, SessionState.CONNECTED)
                 self._on_connected(key, session)
                 return session
             except BaseException:
                 with suppress(Exception):
                     session.close()
-                with suppress(Exception):
-                    if key in self._registry:
-                        self._registry.remove(key)
-                self._aliases.pop(key, None)
+                self._unpublish(key)
                 with suppress(Exception):
                     self._on_disconnected(key)
+                with suppress(Exception):
+                    entry.release()
                 raise
+
+    def _unpublish(self, key: str) -> None:
+        """Drop ``key`` from both alias maps; the caller holds its alias lock."""
+        with self._registry_lock:
+            self._aliases.pop(key, None)
+            with suppress(Exception):
+                if key in self._registry:
+                    self._registry.remove(key)
 
     def _validate_from_core(self, identity: Any) -> None:
         self._validate_identity(
@@ -285,18 +341,20 @@ class BaseInstrument:
 
     def _disconnect_session(self, alias: str, *, raise_on_error: bool) -> None:
         key = self._key(alias)
-        entry = self._aliases.get(key)
-        if entry is None:
-            if raise_on_error:
-                raise DriverPreconditionError(
-                    f"no session is connected as alias {key!r}", code="LPDS-STA-002"
-                )
-            return
         # While still connected, attempt the best-effort source/load safe
         # state. CLOSING disallows typed SCPI calls and must not be entered
         # before the shutdown hook has had a chance to run.
         failure: BaseException | None = None
-        with entry.lock:
+        with self._alias_lock(key):
+            # Resolved under the lock: the alias may have been replaced or
+            # disconnected by the thread this one was waiting for.
+            entry = self._aliases.get(key)
+            if entry is None:
+                if raise_on_error:
+                    raise DriverPreconditionError(
+                        f"no session is connected as alias {key!r}", code="LPDS-STA-002"
+                    )
+                return
             if entry.session.is_connected:
                 try:
                     self._apply_safe_state(key, entry.session, reason="disconnect")
@@ -314,12 +372,11 @@ class BaseInstrument:
                     failure = exc
                 _log.error("transport close failed for alias %r: %s", key, exc)
             finally:
-                self._aliases.pop(key, None)
-                with self._registry_lock, suppress(Exception):
-                    if key in self._registry:
-                        self._registry.remove(key)
+                self._unpublish(key)
                 with suppress(Exception):
                     self._on_disconnected(key)
+                with suppress(Exception):
+                    entry.release()
 
         if failure is not None and raise_on_error:
             if isinstance(failure, Exception):
@@ -355,7 +412,7 @@ class BaseInstrument:
     def _operation_lock(self, alias: str | None = None) -> Iterator[None]:
         """Serialize a multi-command operation across one shared session.
 
-        Lock order is alias entry then core client.  Individual operations use
+        Lock order is alias lock then core client.  Individual operations use
         the same order and both locks are reentrant, so channel code may call
         the normal write/query choke points while holding this transaction.
         """
@@ -541,8 +598,8 @@ class BaseInstrument:
 
     def _reconnect_info(self, alias: str | None = None) -> ConnectionInfo:
         key = self._resolve_alias(alias)
-        entry = self._entry(key)
-        with entry.lock:
+        with self._alias_lock(key):
+            entry = self._entry(key)  # under the lock: never reopen a replaced session
             self._set_state(key, SessionState.RECOVERING)
             try:
                 with translated(operation="reconnect"):

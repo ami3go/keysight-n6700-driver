@@ -13,6 +13,28 @@
   `set_auto_shutdown_on_disconnect(False)` was called — use that only when
   another safety controller (external interlock, a bench manager) already
   owns output state.
+- Typed writes are verified by default (`settings.safety.strict_error_checking`,
+  `set_strict_error_checking()`): the driver reads the SCPI error queue after
+  each write and raises `DriverCommandRejectedError` if it holds anything. That
+  includes an error left by an earlier raw command, so call `check_errors()`
+  or `drain_errors()` after `write_scpi()`. The command has already been sent
+  when the error is raised, so an output-off still takes effect. Turning the
+  check off means a rejected limit or protection setting goes unnoticed; it
+  does not turn off the digitizer lease.
+- While a digitizer capture is held (from `configure_digitize()` until the fetch
+  or `abort_digitize()`), typed calls from any other thread on that connection
+  raise `DriverResourceBusyError` before anything is sent. That includes
+  `measure_*`, `fetch_*`, setpoint reads and setpoint writes: a `MEASure` query
+  would overwrite the captured buffer. Any thread can still switch an output or
+  load input off and verify it, abort a transient, run `shutdown_all()`, read
+  the output state, operation status and protection status, and drain the error
+  queue. The thread that owns the capture keeps its typed access except for
+  calls that would destroy the capture: `measure_*`, `wait_for_*_in_range()`
+  (both send `MEASure`) and `self_test()` (`*TST?` forces a reset) raise
+  `DriverResourceConflictError`. Fetch or abort the capture first.
+- `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
+  error queue. Errors queued earlier are logged, and do not make a shutdown with
+  outputs read back OFF fail; an abort the instrument rejects does.
 - Electronic-load SCPI commands are refused for a real module unless its
   model matches `keysight_n6700.module_capabilities.LOAD_PREFIXES`
   (currently `N679x` — N6791A/N6792A, per the official Keysight

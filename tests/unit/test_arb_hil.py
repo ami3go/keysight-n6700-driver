@@ -664,8 +664,9 @@ def test_an_unreadable_error_queue_fails_the_case(hardware, tmp_path, monkeypatc
     def unreadable(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("queue timeout")
 
-    monkeypatch.setattr(hardware, "drain_errors", unreadable)
-    run(hardware, make_plan(), tmp_path)
+    with monkeypatch.context() as fault:  # healthy again for the fixture's verified disconnect
+        fault.setattr(hardware, "drain_errors", unreadable)
+        run(hardware, make_plan(), tmp_path)
     assert case_files(tmp_path)["CFG-SINE-001"]["verdict"] == "FAIL"
 
 
