@@ -7,6 +7,7 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+While a digitizer capture holds the session, every `;`-separated unit of a raw SCPI message is checked against the lease (#70). `ABOR:TRAN (@1);:ABOR:ACQ (@3)` and `OUTP OFF,(@1);*RST` used to pass because only the first command was looked at. One refused unit rejects the whole message, so nothing of it is sent, including an `OUTP OFF` in it: send an emergency OFF on its own. A message that cannot be split reliably (unbalanced quotes, `#` block data, control characters) is refused as well.
 `n6700ctl` changes only the channels the command targets (#65). `output-off --channels 1` used to switch off every
 channel when the session closed, and a read-only command (`idn`, `discover`, `measure`, `errors`, `capabilities`)
 switched off every output if connecting failed part way. The shutdown on disconnect is now decided before the first
