@@ -8,6 +8,12 @@
   input. `enable_output()` / channel `.set_input(True)` are separate,
   explicit calls, so a script cannot accidentally energize a channel while
   only meaning to program it.
+- Changing a source range while the output is ON may cause a temporary output
+  dropout, so every typed source method that takes a range
+  (`set_voltage_range`, `set_current_range`, and the `voltage_range=` /
+  `current_range=` arguments of `set_voltage_setpoint`, `set_current_limit`
+  and `set_current_setpoint`) refuses it with `LPDS-SAF-020` unless
+  `allow_output_glitch=True` is passed.
 - `disconnect()` / `disconnect_all()` attempt a best-effort shutdown of every
   installed channel first (`shutdown_all()`), unless
   `set_auto_shutdown_on_disconnect(False)` was called — use that only when

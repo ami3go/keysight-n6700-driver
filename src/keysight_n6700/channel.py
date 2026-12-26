@@ -580,7 +580,11 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         return self.capabilities.min_current, self.capabilities.max_current
 
     def set_voltage_setpoint(
-        self, value: float, *, voltage_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        voltage_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         minimum, maximum = self._voltage_bounds()
         voltage = require_number("voltage", value, minimum=minimum, maximum=maximum)
@@ -588,6 +592,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"VOLT {voltage:.12g},{self._chan}")
             return
         range_value = format_numeric_param("voltage_range", voltage_range, minimum=0.0)
+        self._guard_range_change("VOLT", voltage_range, allow_output_glitch)
         self._write(
             f"VOLT:RANG {range_value},{self._chan};:VOLT {voltage:.12g},{self._chan}"
         )
@@ -596,7 +601,11 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         return self._query_float(f"VOLT? {self._chan}")
 
     def set_current_limit(
-        self, value: float, *, current_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        current_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         _minimum, maximum = self._current_bounds()
         current = require_number("current_limit", value, minimum=0.0, maximum=maximum)
@@ -604,6 +613,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"CURR {current:.12g},{self._chan}")
             return
         range_value = format_numeric_param("current_range", current_range, minimum=0.0)
+        self._guard_range_change("CURR", current_range, allow_output_glitch)
         self._write(
             f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
         )
@@ -2784,7 +2794,11 @@ class SMUChannel(PowerSupplyChannel):
         )
 
     def set_current_limit(
-        self, value: float, *, current_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        current_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         self._require_smu()
         current = require_number(
@@ -2792,6 +2806,7 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
+            self._guard_range_change("CURR", current_range, allow_output_glitch)
             self._write(
                 f"CURR:RANG {range_value},{self._chan};:CURR:LIM {current:.12g},{self._chan}"
             )
@@ -2803,7 +2818,11 @@ class SMUChannel(PowerSupplyChannel):
         return self._query_float(f"CURR:LIM? {self._chan}")
 
     def set_current_setpoint(
-        self, value: float, *, current_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        current_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         self._require_smu()
         current = require_number(
@@ -2814,6 +2833,7 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
+            self._guard_range_change("CURR", current_range, allow_output_glitch)
             self._write(
                 f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
             )
