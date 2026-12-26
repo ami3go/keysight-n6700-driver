@@ -27,6 +27,7 @@ class ChannelReplyErrors(TestCase):
         load._acquisition = Mock()
         load._digitize_timing = SimpleNamespace(pretrigger_fill_s=0)
         load._cleanup_failed_digitize = Mock()
+        load._refuse_other_threads = Mock()
         load._write = Mock()
         load._query = Mock(return_value="bad status")
         self.load = load

@@ -61,6 +61,8 @@ def test_cross_thread_transient_abort_allowed_acquisition_abort_denied(driver: N
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(contend).result(timeout=4)
+    # The lease lets the long form through, but the simulator only knows ABOR:TRAN.
+    assert [error.code for error in driver.drain_errors()] == [-113]
     ch.abort_digitize()
 
 
