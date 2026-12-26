@@ -43,6 +43,22 @@ scpi_driver_core          Transport (VISA/TCP/simulated) + ScpiClient + ScpiSess
   (dataclasses -> plain dicts) around calls into the driver's public API.
   Session/alias/safety semantics all come from the driver, not the adapter.
 
+## Lock order
+
+There is one global order: alias lock, then either `_registry_lock` or the core
+client lock.
+
+- **Alias lock**: one reentrant lock per alias name, shared by every session that
+  name ever refers to. It serializes connect, replace, disconnect and all SCPI
+  operations on that alias, and may be held across instrument I/O. Never hold the
+  locks of two aliases at once.
+- **`_registry_lock`**: a leaf lock guarding the alias maps. Never take an alias
+  lock or perform instrument I/O while holding it, so one slow or unreachable
+  instrument cannot block another alias.
+
+A session is published under its alias only after it has opened and its identity
+was accepted.
+
 ## Beyond the transport/session layer
 
 The driver also composes `scpi_driver_core.execution`/`tracing` directly,
