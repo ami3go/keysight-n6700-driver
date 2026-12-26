@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import re
 import struct
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -24,6 +26,12 @@ from .sim_coupling import (
     MeasurementCoupling,
 )
 
+_log = logging.getLogger(__name__)
+
+_CHANNEL_LIST = re.compile(r"\(@([^)]*)\)")
+_CHANNEL_ITEM = re.compile(r"\s*(\d+)\s*(?::\s*(\d+)\s*)?")
+_ERROR_QUERIES = {"SYST:ERR?", "SYSTEM:ERROR?"}
+
 #: Repeat counts and slew rates report INFinity as 9.9E37.
 _INFINITE = 9.9e37
 _UNHANDLED = object()
@@ -39,13 +47,54 @@ _ARB_DEFAULTS = {
 }
 
 
+class _RejectedMessageError(Exception):
+    """A SCPI error that rejects the whole program message; never leaves ``execute``."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(code, message)
+        self.code = code
+        self.message = message
+
+
+def _number(raw: str) -> float:
+    try:
+        return float(raw)
+    except ValueError:
+        raise _RejectedMessageError(-222, f"Data out of range: {raw}") from None
+
+
+def _integer(raw: str) -> int:
+    value = _number(raw)
+    if not math.isfinite(value):
+        raise _RejectedMessageError(-222, f"Data out of range: {raw}")
+    return int(value)
+
+
+def _require_arguments(arguments: tuple[str, ...], count: int = 1) -> None:
+    if len(arguments) < count:
+        raise _RejectedMessageError(-109, "Missing parameter")
+
+
+def _validated_models(models: dict[int, str]) -> dict[int, str]:
+    """Return ``models`` in channel order; module slots are numbered without gaps."""
+    if (
+        any(type(channel) is not int for channel in models)
+        or sorted(models) != list(range(1, len(models) + 1))
+        or len(models) > 4
+    ):
+        raise ValueError(
+            f"models must map contiguous integer channels 1..N (N <= 4), got {list(models)}"
+        )
+    return dict(sorted(models.items()))
+
+
 def _new_sequence_step(shape: str = "PULS") -> dict[str, Any]:
     return {"shape": shape, "pacing": "DWEL", "count": 1.0, "params": {}}
 
 
 def _count(raw: str) -> float:
     value = raw.strip().upper()
-    return _INFINITE if value in {"INF", "INFINITY", "MAX"} else int(float(value))
+    return _INFINITE if value in {"INF", "INFINITY", "MAX"} else _integer(raw.strip())
 
 
 def _shape_keyword(raw: str) -> str | None:
@@ -190,7 +239,9 @@ class SimN6700Instrument:
     ) -> None:
         if sequence_step_base not in {0, 1}:
             raise ValueError("sequence_step_base must be 0 or 1")
-        models = models or {1: "N6751A", 2: "N6781A", 3: "SIM_LOAD", 4: "N6731B"}
+        models = _validated_models(
+            models or {1: "N6751A", 2: "N6781A", 3: "SIM_LOAD", 4: "N6731B"}
+        )
         self.channels: dict[int, _ChannelState] = {}
         for channel, model in models.items():
             state = _ChannelState(model=model.upper(), serial=f"SIM{channel:04d}")
@@ -439,7 +490,7 @@ class SimN6700Instrument:
             self._initiate_transient(st)
 
     def _sequence_step(self, st: _ChannelState, raw_index: str) -> dict[str, Any] | None:
-        index = int(float(raw_index)) - self.sequence_step_base
+        index = _integer(raw_index) - self.sequence_step_base
         if not 0 <= index < len(st.sequence_steps):
             self._push_error(-222, "ARB sequence step does not exist")
             return None
@@ -451,7 +502,7 @@ class SimN6700Instrument:
         channels = self._channels_from_command(norm)
         st = self.channels[channels[0]]
         query = upper.split(None, 1)[0].endswith("?")
-        arguments = self._argument_values(norm) if " " in norm else ()
+        arguments = self._split_arguments(norm)
         settings: list[tuple[str, Any]] = [
             ("ARB:FUNC:TYPE", "arb_type"),
             ("ARB:FUNC:SHAP", "arb_shape"),
@@ -467,6 +518,7 @@ class SimN6700Instrument:
             if query:
                 value = getattr(st, attribute)
                 return ("1" if value else "0") if isinstance(value, bool) else str(value)
+            _require_arguments(arguments)
             raw = arguments[0]
             parsed: Any
             if attribute == "arb_type":
@@ -516,11 +568,12 @@ class SimN6700Instrument:
                 return "100"
             return str(min(100, max(16, (511 - fixed_points) // smooth_shapes)))
         if header == "ARB:SEQ:STEP:FUNC:SHAP":
+            _require_arguments(arguments, 1 if query else 2)
             if query:
                 step = self._sequence_step(st, arguments[0])
                 return "" if step is None else step["shape"]
             shape = _shape_keyword(arguments[0])
-            index = int(float(arguments[1])) - self.sequence_step_base
+            index = _integer(arguments[1]) - self.sequence_step_base
             if shape is None or shape in {"CDW", "SEQ", "NONE"}:
                 self._push_error(-222, "Invalid ARB sequence step shape")
             elif index == len(st.sequence_steps):
@@ -533,6 +586,7 @@ class SimN6700Instrument:
         for command, key in (("ARB:SEQ:STEP:PAC", "pacing"), ("ARB:SEQ:STEP:COUN", "count")):
             if header != command:
                 continue
+            _require_arguments(arguments, 1 if query else 2)
             step = self._sequence_step(st, arguments[-1])
             if step is None:
                 return "" if query else None
@@ -542,6 +596,7 @@ class SimN6700Instrument:
             return None
         match = re.match(r"^ARB:SEQ:STEP:(VOLT|CURR):([A-Z:]+)$", header)
         if match:
+            _require_arguments(arguments, 1 if query else 2)
             step = self._sequence_step(st, arguments[-1])
             if step is None:
                 return "" if query else None
@@ -549,7 +604,7 @@ class SimN6700Instrument:
             if query:
                 values = step["params"].get(key, _ARB_DEFAULTS.get(match.group(2), (0.0,)))
                 return ",".join(str(value) for value in values)
-            step["params"][key] = tuple(float(value) for value in arguments[:-1])
+            step["params"][key] = tuple(_number(value) for value in arguments[:-1])
             return None
         # The resistance node has no short form: ARB:RES:... is undefined.
         match = re.match(r"^ARB:(VOLT|CURR|RESISTANCE|POW):([A-Z:]+)$", header)
@@ -560,8 +615,10 @@ class SimN6700Instrument:
             if query:
                 values = st.arb_values.get(key, _ARB_DEFAULTS.get(match.group(2), (0.0,)))
                 return ",".join(str(value) for value in values)
+            _require_arguments(arguments)
+            levels = tuple(_number(value) for value in arguments)
             for ch in channels:
-                self.channels[ch].arb_values[key] = tuple(float(value) for value in arguments)
+                self.channels[ch].arb_values[key] = levels
             return None
         return _UNHANDLED
 
@@ -590,7 +647,9 @@ class SimN6700Instrument:
             if unit.startswith("*"):
                 units.append(unit)
                 continue
-            full = unit[1:] if unit.startswith(":") else path + unit
+            full = unit[1:].strip() if unit.startswith(":") else path + unit
+            if not full:
+                raise _RejectedMessageError(-102, "Syntax error: empty program message unit")
             header = full.split(None, 1)[0].rstrip("?")
             path = header[: header.rfind(":") + 1] if ":" in header else ""
             units.append(full)
@@ -725,25 +784,126 @@ class SimN6700Instrument:
             "POW": "power",
         }[subsystem]
 
-    @staticmethod
-    def _argument_values(command: str) -> tuple[str, ...]:
-        payload = command.split(None, 1)[1]
-        payload = re.sub(r",?\s*\(@[^)]*\)\s*$", "", payload)
+    @classmethod
+    def _split_arguments(cls, command: str) -> tuple[str, ...]:
+        """Parameters without the channel list; may be empty."""
+        payload = re.sub(r",?\s*\(@[^)]*\)\s*$", "", cls._arguments(command))
         return tuple(value.strip() for value in payload.split(",") if value.strip())
+
+    @classmethod
+    def _argument_values(cls, command: str) -> tuple[str, ...]:
+        """Parameters of a command that needs at least one (else -109)."""
+        arguments = cls._split_arguments(command)
+        _require_arguments(arguments)
+        return arguments
 
     @classmethod
     def _float_arguments(cls, command: str) -> tuple[float, ...]:
         return tuple(float(value) for value in cls._argument_values(command))
 
+    def _check_channel_list(self, unit: str) -> None:
+        """Reject a malformed channel list or one that names an uninstalled channel."""
+        if self.mainframe_global_arb_trigger and unit.upper().startswith("TRIG:ARB:SOUR"):
+            return  # takes no channel list at all; the command itself answers -108
+        match = _CHANNEL_LIST.search(unit)
+        if match is None or not match.group(1).strip():
+            return
+        for item in match.group(1).split(","):
+            bounds = _CHANNEL_ITEM.fullmatch(item)
+            if bounds is None:
+                raise _RejectedMessageError(-102, "Syntax error: invalid channel list")
+            first = int(bounds.group(1))
+            last = int(bounds.group(2) or first)
+            if last < first:
+                raise _RejectedMessageError(-102, "Syntax error: descending channel range")
+            # Installed channels are always contiguous 1..N.
+            for channel in (first, last):
+                if channel not in self.channels:
+                    raise _RejectedMessageError(
+                        -222, f"Data out of range: channel {channel} is not installed"
+                    )
+
+    _MESSAGE_STATE: ClassVar[tuple[str, ...]] = (
+        "remote_state", "watchdog_enabled", "watchdog_delay_s", "array_format", "array_border",
+        "global_arb_trigger_source",
+    )
+
+    def _checkpoint(self) -> Callable[[], None]:
+        """Capture the programmable state; the returned function restores it in place."""
+        settings = {name: getattr(self, name) for name in self._MESSAGE_STATE}
+        errors = list(self.errors)
+        files = dict(self.files)
+        channels = {}
+        for channel, st in self.channels.items():
+            saved = dict(vars(st))
+            # The only channel attributes that commands mutate in place.
+            saved["arb_values"] = dict(st.arb_values)
+            saved["sequence_steps"] = [
+                {**step, "params": dict(step["params"])} for step in st.sequence_steps
+            ]
+            channels[channel] = saved
+
+        def restore() -> None:
+            for name, value in settings.items():
+                setattr(self, name, value)
+            self.errors[:] = errors
+            self.files = files
+            for channel, saved in channels.items():
+                vars(self.channels[channel]).update(saved)
+
+        return restore
+
     def execute(self, message: str) -> str | bytes | None:
-        """Execute one SCPI program message and preserve all query replies.
+        """Execute one SCPI program message; bad input queues a SCPI error and never raises.
+
+        An uninstalled channel or a missing or unparsable parameter rejects the whole
+        message: no unit takes effect, each query gets an empty reply, and an error query in
+        the same message reports the rejection. An unexpected exception (a simulator or
+        coupling bug) is logged and handled the same way, as error -200. Channel lists are
+        checked before the first unit runs; for the other rejections a dynamic coupling may
+        briefly see, and is then told to leave, the state set by earlier units.
+        """
+        restore = self._checkpoint()
+        units: list[str] | None = None
+        try:
+            units = self._expand_message(message)
+            for unit in units:
+                self._check_channel_list(unit)
+            return self._execute_units(units)
+        except _RejectedMessageError as exc:
+            code, text = exc.code, exc.message
+        except Exception as exc:
+            _log.exception("simulator failed on %r", message)
+            code, text = -200, f"Execution error: unexpected {type(exc).__name__} in the simulator"
+        restore()
+        try:
+            self._notify_coupling()
+        except Exception:
+            _log.exception("coupling failed while a message was rolled back")
+        self._push_error(code, text)
+        if units is None:
+            return "" if message.rstrip().endswith("?") else None
+        queries = [header for header in map(self._header, units) if header.endswith("?")]
+        if not queries:
+            return None
+        return ";".join(
+            self._next_error() if header in _ERROR_QUERIES else "" for header in queries
+        )
+
+    def _next_error(self) -> str:
+        if not self.errors:
+            return '0,"No error"'
+        code, text = self.errors.pop(0)
+        return f'{code},"{text}"'
+
+    def _execute_units(self, units: list[str]) -> str | bytes | None:
+        """Run the units of one program message and preserve all query replies.
 
         The real N6700C commits source VOLT/CURR program-message writes at
         the terminator.  A query in the *same* program message therefore
         observes the previous setpoint.  Only these bench-traced headers are
         deferred; other, untraced command families retain legacy semantics.
         """
-        units = self._expand_message(message)
         responses: list[str | bytes] = []
         staged: list[str] = []
         has_query = any(unit.split(None, 1)[0].endswith("?") for unit in units)
@@ -820,11 +980,8 @@ class SimN6700Instrument:
                 f"CHAN{channel}:{state.model}" for channel, state in self.channels.items()
             )
 
-        if header in {"SYST:ERR?", "SYSTEM:ERROR?"}:
-            if self.errors:
-                code, message = self.errors.pop(0)
-                return f'{code},"{message}"'
-            return '0,"No error"'
+        if header in _ERROR_QUERIES:
+            return self._next_error()
         if header in {"SYST:CHAN:COUN?", "SYSTEM:CHANNEL:COUNT?"}:
             return str(len(self.channels))
         if header in {"SYST:CHAN:MOD?", "SYSTEM:CHANNEL:MODEL?"}:
@@ -870,7 +1027,7 @@ class SimN6700Instrument:
             channels = self._channels_from_command(norm)
             return ",".join(str(self.channels[ch].operation_ptr) for ch in channels)
         if upper.startswith("STAT:OPER:PTR") or upper.startswith("STATUS:OPERATION:PTRANSITION"):
-            ptr = int(float(self._argument_values(norm)[0]))
+            ptr = _integer(self._argument_values(norm)[0])
             for ch in self._channels_from_command(norm):
                 self.channels[ch].operation_ptr = ptr
             return None
@@ -1084,7 +1241,7 @@ class SimN6700Instrument:
                 channels = self._channels_from_command(norm)
                 return self._query_values(channels, attr)
             if upper.startswith(name):
-                value = float(norm.split(None, 1)[1].split(",")[0])
+                value = _number(self._argument_values(norm)[0])
                 for ch in self._channels_from_command(norm):
                     setattr(self.channels[ch], attr, value)
                 return None
@@ -1164,7 +1321,7 @@ class SimN6700Instrument:
                 return self._query_values(self._channels_from_command(norm), slew_attribute)
             if upper.startswith(f"{quantity}:SLEW"):
                 raw = self._argument_values(norm)[0].upper()
-                value = _INFINITE if raw in {"INF", "INFINITY", "MAX"} else float(raw)
+                value = _INFINITE if raw in {"INF", "INFINITY", "MAX"} else _number(raw)
                 for ch in self._channels_from_command(norm):
                     setattr(self.channels[ch], slew_attribute, value)
                 return None
@@ -1191,7 +1348,7 @@ class SimN6700Instrument:
             if upper.startswith(f"{quantity}:TRIG?"):
                 return self._query_values(self._channels_from_command(norm), triggered_attribute)
             if upper.startswith(f"{quantity}:TRIG"):
-                value = float(self._argument_values(norm)[0])
+                value = _number(self._argument_values(norm)[0])
                 for ch in self._channels_from_command(norm):
                     setattr(self.channels[ch], triggered_attribute, value)
                 return None
@@ -1225,7 +1382,7 @@ class SimN6700Instrument:
             if upper.startswith(list_header):
                 try:
                     profile_values = self._float_arguments(norm)
-                except (ValueError, IndexError):
+                except ValueError:
                     self._push_error(-222, "Invalid LIST level")
                     return None
                 channels = self._channels_from_command(norm)
@@ -1494,7 +1651,7 @@ class SimN6700Instrument:
             return "1" if self.channels[ch].measure_current_enabled else "0"
         if upper.startswith("SENS:FUNC:VOLT") or upper.startswith("SENS:FUNC:CURR"):
             kind = "voltage" if upper.startswith("SENS:FUNC:VOLT") else "current"
-            enabled = upper.split(None, 1)[1].split(",")[0] in {"1", "ON"}
+            enabled = self._argument_values(upper)[0] in {"1", "ON"}
             for ch in self._channels_from_command(norm):
                 st = self.channels[ch]
                 if kind == "voltage":
@@ -1505,14 +1662,14 @@ class SimN6700Instrument:
         if upper.startswith("SENS:SWE:OFFS:POIN?"):
             return self._query_values(self._channels_from_command(norm), "sweep_offset_points")
         if upper.startswith("SENS:SWE:OFFS:POIN"):
-            value = int(float(norm.split(None, 1)[1].split(",")[0]))
+            value = _integer(self._argument_values(norm)[0])
             for ch in self._channels_from_command(norm):
                 self.channels[ch].sweep_offset_points = value
             return None
         if upper.startswith("SENS:SWE:TINT:RES?"):
             return self.channels[self._channels_from_command(norm)[0]].sweep_resolution
         if upper.startswith("SENS:SWE:TINT:RES"):
-            mode = norm.split(None, 1)[1].split(",")[0].upper()
+            mode = self._argument_values(norm)[0].upper()
             if mode not in {"RES20", "RES40"}:
                 self._push_error(-222, f"Invalid time interval resolution: {mode}")
             else:
@@ -1522,7 +1679,9 @@ class SimN6700Instrument:
         if upper.startswith("SENS:SWE:TINT?"):
             return self._query_values(self._channels_from_command(norm), "sweep_interval_s")
         if upper.startswith("SENS:SWE:TINT"):
-            requested = float(norm.split(None, 1)[1].split(",")[0])
+            requested = _number(self._argument_values(norm)[0])
+            if not math.isfinite(requested):
+                raise _RejectedMessageError(-222, f"Data out of range: {requested}")
             for ch in self._channels_from_command(norm):
                 st = self.channels[ch]
                 # Approximate the manual's interval quantization, not the
@@ -1537,19 +1696,19 @@ class SimN6700Instrument:
         if upper.startswith("SENS:SWE:POIN?"):
             return self._query_values(self._channels_from_command(norm), "sweep_points")
         if upper.startswith("SENS:SWE:POIN"):
-            value = int(float(norm.split(None, 1)[1].split(",")[0]))
+            value = _integer(self._argument_values(norm)[0])
             for ch in self._channels_from_command(norm):
                 self.channels[ch].sweep_points = value
             return None
         if upper.startswith("TRIG:ACQ:SOUR"):
             if not upper.startswith("TRIG:ACQ:SOUR?"):
-                source = upper.split(None, 1)[1].split(",")[0].strip()
+                source = self._argument_values(upper)[0]
                 for ch in self._channels_from_command(norm):
                     self.channels[ch].trigger_acq_source = source
             return None
         if upper.startswith("TRIG:ACQ:VOLT:SLOP") or upper.startswith("TRIG:ACQ:CURR:SLOP"):
             if not upper.split(None, 1)[0].endswith("?"):
-                slope = upper.split(None, 1)[1].split(",")[0].strip()
+                slope = self._argument_values(upper)[0]
                 for ch in self._channels_from_command(norm):
                     if upper.startswith("TRIG:ACQ:VOLT"):
                         self.channels[ch].trigger_acq_volt_slope = slope
@@ -1559,7 +1718,7 @@ class SimN6700Instrument:
         if upper.startswith("TRIG:ACQ:VOLT") or upper.startswith("TRIG:ACQ:CURR"):
             if not upper.split(None, 1)[0].endswith("?"):
                 try:
-                    level = float(norm.split(None, 1)[1].split(",")[0])
+                    level = float(self._argument_values(norm)[0])
                 except ValueError:
                     self._push_error(-222, f"Data out of range: {norm}")
                     return None

@@ -67,7 +67,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             driver = N6700.connect_simulated(
-                models={plan.channel: plan.module_model}, mainframe_model="N6705C"
+                # Simulated slots have no gaps: fill the ones below the planned channel.
+                models=dict.fromkeys(range(1, plan.channel + 1), plan.module_model),
+                mainframe_model="N6705C",
             )
         summary = run_arb_hil(driver, plan, args.output, env=os.environ, dry_run=not args.hardware)
     except HilRefused as refusal:

@@ -144,3 +144,10 @@ def test_the_shipped_example_plan_can_never_be_run_as_is(tmp_path, monkeypatch, 
     (tmp_path / "plan.json").write_text(json.dumps(example))
     assert main(argv(tmp_path, "--hardware", operator="REPLACE-operator-name")) == 2
     assert connects == []
+
+
+def test_dry_run_works_for_a_channel_other_than_1(tmp_path, monkeypatch, connects) -> None:
+    clear_env(monkeypatch)
+    write_plan(tmp_path, make_plan(lambda p: p["instrument"].__setitem__("channel", 2)))
+    assert main(argv(tmp_path)) == 0
+    assert json.loads((tmp_path / "out" / "summary.json").read_text())["dry_run"] is True
