@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from robot.api import logger
 from robot.api.deco import keyword, library, not_keyword
@@ -23,7 +23,9 @@ from robot.api.deco import keyword, library, not_keyword
 from keysight_n6700 import (
     N6700,
     ArbSequenceStep,
+    DriverError,
     DriverTimeoutError,
+    PowerSupplyChannel,
     VoltageTransientToken,
     read_arb_csv,
     shape_from_name,
@@ -215,6 +217,55 @@ def _as_sequence_steps(steps: Any) -> list[ArbSequenceStep]:
 
 
 @not_keyword
+def _attach_outcome(error: BaseException, outcome: str) -> None:
+    """Log ``outcome`` and add it to ``error``, including its message, which is all Robot shows."""
+    logger.warn(outcome)
+    if isinstance(error, DriverError):
+        error.message = f"{error.message}; {outcome}"
+    if hasattr(error, "add_note"):  # Python 3.11+
+        error.add_note(outcome)
+
+
+class _RequestedSetting(NamedTuple):
+    name: str
+    value: float | bool
+    unit: str
+    read: Callable[[], float | bool]
+
+    def text(self, value: float | bool) -> str:
+        if isinstance(value, bool):
+            return "ON" if value else "OFF"
+        return f"{value:.12g} {self.unit}"
+
+
+def _describe_settings(requested: Sequence[_RequestedSetting]) -> str:
+    """Read every requested setting back and sort it into applied / NOT applied / unknown.
+
+    Readback, not the write that raised, decides: the SCPI error queue does not
+    say which command an error belongs to.
+    """
+    applied: list[str] = []
+    not_applied: list[str] = []
+    unknown: list[str] = []
+    readable = True
+    for setting in requested:
+        wanted = f"{setting.name} {setting.text(setting.value)}"
+        if readable:
+            try:
+                actual = setting.read()
+            except Exception:
+                readable = False  # do not wait for a timeout per setting
+        if not readable:
+            unknown.append(wanted)
+        # The instrument may round to its programming resolution.
+        elif math.isclose(actual, setting.value, rel_tol=1e-3, abs_tol=1e-9):
+            applied.append(wanted)
+        else:
+            not_applied.append(f"{wanted} (reads {setting.text(actual)})")
+    groups = (("applied", applied), ("NOT applied", not_applied), ("unknown", unknown))
+    return "; ".join(f"{label}: {', '.join(items)}" for label, items in groups if items)
+
+
 def _serialize(value: Any) -> Any:
     """Convert typed driver values into Robot-friendly Python primitives."""
     if is_dataclass(value) and not isinstance(value, type):
@@ -272,18 +323,47 @@ class KeysightN6700Library:
             self._driver.enable_output(channel, alias=alias)
             self._post_write(alias)
         except BaseException as primary:
-            try:
-                self._driver.disable_output(channel, alias=alias)
-                outcome = f"channel {channel} output verified OFF after the failed enable"
-            except Exception as cleanup_error:
-                outcome = (
-                    f"channel {channel} output may still be ON: switching it off after the "
-                    f"failed enable also failed: {type(cleanup_error).__name__}: {cleanup_error}"
-                )
-            logger.warn(outcome)
-            if hasattr(primary, "add_note"):  # Python 3.11+
-                primary.add_note(outcome)
+            _attach_outcome(primary, self._switch_off_after(channel, alias, "the failed enable"))
             raise
+
+    @not_keyword
+    def _switch_off_after(self, channel: int, alias: str | None, cause: str) -> str:
+        """Attempt the verified output-off and describe the outcome; never raises ``Exception``."""
+        try:
+            self._driver.disable_output(channel, alias=alias)
+        except Exception as cleanup_error:
+            return (
+                f"channel {channel} output may still be ON: switching it off after {cause} "
+                f"also failed: {type(cleanup_error).__name__}: {cleanup_error}"
+            )
+        return f"channel {channel} output verified OFF after {cause}"
+
+    @not_keyword
+    def _handle_failed_settings(
+        self,
+        primary: BaseException,
+        channel: PowerSupplyChannel,
+        alias: str | None,
+        requested: Sequence[_RequestedSetting],
+        off_on_error: bool,
+    ) -> None:
+        """Say on ``primary`` what state a live output was left in; switch it off if asked."""
+        number = channel.channel
+        output_on: bool | None
+        try:
+            output_on = channel.get_output()
+        except Exception:
+            output_on = None
+        if output_on is False:
+            return
+        if off_on_error:
+            # Before the settings readback, which must not delay output-off.
+            outcome = self._switch_off_after(number, alias, "the failed setting")
+        elif output_on:
+            outcome = f"channel {number} output is STILL ON"
+        else:
+            outcome = f"channel {number} output state is UNKNOWN and may still be ON"
+        _attach_outcome(primary, f"{outcome}; {_describe_settings(requested)}")
 
     # -- connection -----------------------------------------------------------
 
@@ -1092,6 +1172,7 @@ class KeysightN6700Library:
         ovp: Any | None = None,
         ocp: Any | None = None,
         alias: str | None = None,
+        off_on_error: Any = False,
     ) -> dict[str, Any]:
         """Configure voltage/current/protection and optionally enable output.
 
@@ -1100,7 +1181,15 @@ class KeysightN6700Library:
         verified. If enabling fails, the keyword attempts to switch the output
         off. With ``output=False`` the output is switched off first.
 
-        A rejected setting does not switch off an output that was already ON.
+        If a setting fails while the output is already ON, the output stays ON
+        by default, so a running DUT is not cut off. The error then says that
+        the output is still ON and lists, from readback, which settings are
+        applied, not applied or unknown, including OVP and OCP. With
+        ``off_on_error=True`` the keyword switches the output off instead and
+        adds the outcome to the error. This covers any failure while the
+        settings are being written, including a value the driver itself refuses
+        as out of range. It has no effect on an output that is already OFF, or
+        when an argument cannot be parsed: nothing has been sent then.
         """
         ch_num = _as_channel(channel)
         voltage_v = _as_float(voltage, name="voltage")
@@ -1108,26 +1197,40 @@ class KeysightN6700Library:
         ovp_v = _as_float(ovp, name="ovp") if ovp is not None and str(ovp).strip() != "" else None
         ocp_enabled = _as_bool(ocp, name="ocp") if ocp is not None and str(ocp).strip() != "" else None
         output_enabled = _as_bool(output, name="output")
+        switch_off = _as_bool(off_on_error, name="off_on_error")
 
         ch = self._driver.power_supply(ch_num, alias=alias)
-        if not output_enabled:
-            self._driver.disable_output(ch_num, alias=alias)
-        # OVP goes first so it covers the new voltage, except when lowering the
-        # voltage of a live output, where a lower OVP would trip at the old one.
-        ovp_last = ovp_v is not None and ch.get_voltage_setpoint() > voltage_v
-        if ovp_v is not None and not ovp_last:
-            ch.set_ovp(ovp_v)
-        ch.set_voltage_setpoint(voltage_v)
-        ch.set_current_limit(current_a)
-        if ovp_v is not None and ovp_last:
-            ch.set_ovp(ovp_v)
+        requested = [
+            _RequestedSetting("voltage", voltage_v, "V", ch.get_voltage_setpoint),
+            _RequestedSetting("current limit", current_a, "A", ch.get_current_limit),
+        ]
+        if ovp_v is not None:
+            requested.append(_RequestedSetting("OVP", ovp_v, "V", ch.get_ovp))
         if ocp_enabled is not None:
-            ch.set_ocp(ocp_enabled)
+            requested.append(_RequestedSetting("OCP", ocp_enabled, "", ch.get_ocp))
+        try:
+            if not output_enabled:
+                self._driver.disable_output(ch_num, alias=alias)
+            # OVP goes first so it covers the new voltage, except when lowering the
+            # voltage of a live output, where a lower OVP would trip at the old one.
+            ovp_last = ovp_v is not None and ch.get_voltage_setpoint() > voltage_v
+            if ovp_v is not None and not ovp_last:
+                ch.set_ovp(ovp_v)
+            ch.set_voltage_setpoint(voltage_v)
+            ch.set_current_limit(current_a)
+            if ovp_v is not None and ovp_last:
+                ch.set_ovp(ovp_v)
+            if ocp_enabled is not None:
+                ch.set_ocp(ocp_enabled)
+            if output_enabled:
+                self._driver.check_errors(alias=alias)
+            else:
+                self._post_write(alias)
+        except BaseException as primary:
+            self._handle_failed_settings(primary, ch, alias, requested, switch_off)
+            raise
         if output_enabled:
-            self._driver.check_errors(alias=alias)
             self._enable_output_or_switch_off(ch_num, alias)
-        else:
-            self._post_write(alias)
         return {
             "channel": ch_num,
             "voltage_V": voltage_v,
