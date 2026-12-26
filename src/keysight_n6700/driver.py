@@ -712,7 +712,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
         def action(session: ScpiSession) -> None:
             with self._digitize_leases.command(self._resolve_alias(alias), command):
-                session.client.write(command)
+                session.client.write(command, timeout_s=self._io_timeout(alias))
 
         self._execute_operation(
             "write_scpi", action, alias=alias, required_states=_CONNECTED_STATES
@@ -752,7 +752,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         def action(session: ScpiSession) -> str:
             with self._digitize_leases.command(self._resolve_alias(alias), command):
                 return session.client.query(
-                    command, replay_policy=replay_policy, retry_policy=retry_policy
+                    command,
+                    replay_policy=replay_policy,
+                    retry_policy=retry_policy,
+                    timeout_s=self._io_timeout(alias),
                 )
 
         response = self._execute_operation(
@@ -803,7 +806,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         def action(session: ScpiSession) -> bytes:
             with self._digitize_leases.command(self._resolve_alias(alias), command):
                 return session.client.query_binary_block(
-                    command, maximum_size=max_bytes, consume_terminator=True
+                    command,
+                    maximum_size=max_bytes,
+                    consume_terminator=True,
+                    timeout_s=self._io_timeout(alias),
                 )
 
         payload = self._execute_operation(
