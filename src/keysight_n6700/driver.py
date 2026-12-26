@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
@@ -588,6 +588,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._discovery[key] = _AliasDiscovery()
         try:
             if reset_on_connect:
+                if clear_errors_on_connect:
+                    # An old error must not make the checked *RST look rejected.
+                    self.clear_device_errors(alias=key)
                 self.reset_device(alias=key)
             if clear_errors_on_connect:
                 self.clear_device_errors(alias=key)
@@ -768,16 +771,22 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         alias: str | None = None,
         operation: str = "write",
     ) -> None:
-        """Write and drain the SCPI error queue under the same client lock."""
+        """Write and drain the SCPI error queue under the same client lock.
+
+        Any queued error raises ``DriverCommandRejectedError``, including one
+        left by an earlier command. The command has already been sent by then,
+        so an output-off still takes effect. ``set_strict_error_checking(False)``
+        skips only the error-queue check: the digitizer lease always applies.
+        """
         key = self._resolve_alias(alias)
-        if not self._strict_error_checking:
-            self._write(command, alias=key, operation=operation)
-            return
+        strict = self._strict_error_checking
         timeout = self._io_timeout(key)
 
         def action(session: ScpiSession) -> None:
             with self._digitize_leases.command(key, command), session.client.operation_lock():
                 session.client.write(command, timeout_s=timeout)
+                if not strict:
+                    return
                 errors = ScpiErrorQueue(client=session.client).drain(timeout_s=timeout)
             if errors:
                 raise DriverCommandRejectedError(
@@ -2619,18 +2628,13 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         entry = self._entry(key)
         with entry.lock:
             installed = self._discovery.get(key, _AliasDiscovery()).channels
-            abort_errors: dict[int, str] = {}
-            for ch_num in sorted(installed):
-                try:
-                    ch = self.channel(ch_num, alias=key)
-                    if isinstance(ch, ElectronicLoadChannel):
-                        ch._emergency_abort_load_transient()
-                    elif isinstance(ch, PowerSupplyChannel):
-                        ch._emergency_abort_voltage_transient()
-                except Exception as exc:
-                    abort_errors[ch_num] = f"transient abort failed: {exc}"
-
+            # No error-queue I/O until the outputs are off: a slow or failing
+            # SYST:ERR? must not delay OUTP OFF.
+            abort_errors = self._abort_transients(installed, alias=key, checked=False)
             result = self._shutdown_session(key, entry.session)
+            if self._strict_error_checking:
+                unconfirmed = self._confirm_transient_aborts(installed, alias=key)
+                abort_errors = {**unconfirmed, **abort_errors}
             if abort_errors:
                 merged: list[ShutdownChannelResult] = []
                 for item in result.results:
@@ -2644,6 +2648,41 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 result = ShutdownResult(tuple(merged))
             self._last_shutdown[key] = result
         return result
+
+    def _abort_transients(
+        self, channels: Iterable[int], *, alias: str, checked: bool
+    ) -> dict[int, str]:
+        failures: dict[int, str] = {}
+        for ch_num in sorted(channels):
+            try:
+                ch = self.channel(ch_num, alias=alias)
+                if isinstance(ch, ElectronicLoadChannel):
+                    ch._emergency_abort_load_transient(checked=checked)
+                elif isinstance(ch, PowerSupplyChannel):
+                    ch._emergency_abort_voltage_transient(checked=checked)
+            except Exception as exc:
+                failures[ch_num] = f"transient abort failed: {exc}"
+        return failures
+
+    def _confirm_transient_aborts(self, channels: Iterable[int], *, alias: str) -> dict[int, str]:
+        """After output-off, find out whether any unchecked abort was rejected.
+
+        The queue may also hold errors that predate the shutdown and say
+        nothing about it. If it is not empty, log it and repeat the idempotent
+        aborts checked: with a clean queue, a new error belongs to the abort.
+        """
+        try:
+            errors = self.drain_errors(alias=alias)
+        except Exception as exc:
+            return dict.fromkeys(channels, f"transient abort not verified: {exc}")
+        if not errors:
+            return {}
+        _log.warning(
+            "SCPI errors queued before or during shutdown of %r: %s",
+            alias,
+            [(item.code, item.message) for item in errors],
+        )
+        return self._abort_transients(channels, alias=alias, checked=True)
 
     @capability(
         "safety.watchdog.enable",

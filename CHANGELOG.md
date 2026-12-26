@@ -7,6 +7,10 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+**Behavior change:** strict error checking is now really on by default (#62). The packaged configuration set `settings.safety.strict_error_checking` to `false`, overriding the constructor, so typed writes never read the SCPI error queue. A typed write now raises `DriverCommandRejectedError` when the queue holds an error, including one left by an earlier raw command, and costs at least one extra `SYST:ERR?` round trip. Saved configuration files that contain `false` still turn it off: change them to `true`, or call `set_strict_error_checking(True)`.
+
+The digitizer lease now applies to typed writes even with strict error checking off. An error already in the queue can no longer keep `ABOR:TRAN` from being sent, delay `OUTP OFF` during shutdown, or make a shutdown with outputs verified OFF fail. `connect()` with both `reset_on_connect` and `clear_errors_on_connect` clears old errors before the reset as well.
+
 An `*IDN?` answered with a SCPI error tuple is reported as that error, never parsed as an identity. The virtual N6700's busy denial to a second client (`-380,"Simulator busy"`) is now a retryable `DriverDeviceBusyError` (`LPDS-DEV-007`, `Retryable=yes`, `Recovery=RETRY_ALLOWED`). It used to be `unsupported manufacturer in *IDN? response: '-380'` (`LPDS-DEV-005`, not retryable). Any other error tuple is a `DriverIdentityError` (`LPDS-DEV-003`) that names the error. A physical N6700 accepts up to six simultaneous LAN connections and does not answer a second client this way.
 
 With a measurement coupling set, an electronic-load channel whose input is OFF now reports the coupled terminal voltage (the DUT's open-circuit output) for `MEAS:VOLT?` instead of 0 V; its current and power stay 0. A powered DUT with the load off was previously unreadable, which made test bodies that check the output before enabling the load fail.
