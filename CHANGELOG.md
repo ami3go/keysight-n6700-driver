@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+A digitizer lease whose owner thread has exited no longer blocks the session for good (#69). `abort_digitize()` now works from any thread in that case, and `disconnect()`, `disconnect_all()` and `connect(replace=True)` abort the abandoned capture themselves; if that abort cannot be verified they log a warning and close anyway. A live owner still cannot be displaced, and a refused `abort_digitize()` from another thread no longer marks the owner's capture `UNKNOWN`. Ownership follows the thread itself, so a new thread that happens to reuse the old thread id does not inherit it.
+
 While a digitizer capture holds the session, every `;`-separated unit of a raw SCPI message is checked against the lease (#70). `ABOR:TRAN (@1);:ABOR:ACQ (@3)` and `OUTP OFF,(@1);*RST` used to pass because only the first command was looked at. One refused unit rejects the whole message, so nothing of it is sent, including an `OUTP OFF` in it: send an emergency OFF on its own. A message that cannot be split reliably (unbalanced quotes, `#` block data, control characters) is refused as well.
 
 An `*IDN?` answered with a SCPI error tuple is reported as that error, never parsed as an identity. The virtual N6700's busy denial to a second client (`-380,"Simulator busy"`) is now a retryable `DriverDeviceBusyError` (`LPDS-DEV-007`, `Retryable=yes`, `Recovery=RETRY_ALLOWED`). It used to be `unsupported manufacturer in *IDN? response: '-380'` (`LPDS-DEV-005`, not retryable). Any other error tuple is a `DriverIdentityError` (`LPDS-DEV-003`) that names the error. A physical N6700 accepts up to six simultaneous LAN connections and does not answer a second client this way.

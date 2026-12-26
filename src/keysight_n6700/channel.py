@@ -138,6 +138,8 @@ class _DriverProtocol(Protocol):
 
     def _begin_digitize(self, channel: int) -> None: ...
 
+    def _claim_digitize_abort(self, channel: int) -> None: ...
+
     def _end_digitize(self, channel: int) -> None: ...
 
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes: ...
@@ -4600,9 +4602,14 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         ``configure_digitize`` replaced are restored and read back, so later
         DC ``MEASure`` queries use their pre-capture aperture again. A fetched
         capture can still be re-fetched or re-armed until this is called.
+
+        Any thread may abort a capture whose owner thread has exited. While
+        the owner is alive, other threads get ``DriverResourceBusyError`` and
+        the capture is left untouched.
         """
         self._require_digitizing()
         self._validate_digitize_timeout(timeout_s)
+        self._driver._claim_digitize_abort(self.channel)
         try:
             self._write(f"ABOR:ACQ {self._chan}")
 
