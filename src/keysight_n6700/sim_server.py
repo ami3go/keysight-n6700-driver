@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
+import re
 import socketserver
 import threading
 from contextlib import suppress
@@ -26,6 +28,10 @@ from .sim_fault_plan import (
     TCPFaultPlan,
 )
 from .simulator import SimN6700Instrument
+
+_log = logging.getLogger(__name__)
+
+_QUERY = re.compile(r"\?(?:\s|;|$)")
 
 _PRIVATE_LAN_NETWORKS = tuple(IPv4Network(cidr) for cidr in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -76,6 +82,23 @@ class SimulatorServerConfig:
             raise SimulatorServerError("max_message_bytes must be 1..1048576")
         if not isinstance(self.socket_timeout_s, (float, int)) or not 0 < self.socket_timeout_s <= 10:
             raise SimulatorServerError("socket timeout must be finite and within (0,10]")
+
+
+def _execute_guarded(instrument: SimN6700Instrument, command: str) -> bytes | None:
+    """Run one command; a simulator bug queues -200 instead of dropping the client.
+
+    No socket is touched here, so connection errors still end the session as usual.
+    """
+    try:
+        result = instrument.execute(command)
+        return result.encode("ascii") if isinstance(result, str) else result
+    except Exception as exc:
+        _log.exception("simulator failed on %r", command)
+        instrument._push_error(
+            -200, f"Execution error: unexpected {type(exc).__name__} in the simulator"
+        )
+        # A query must still be answered, or the client waits for its timeout.
+        return b"" if _QUERY.search(command) else None
 
 
 class _SimulatorTCPHandler(socketserver.BaseRequestHandler):
@@ -140,14 +163,13 @@ class _SimulatorTCPHandler(socketserver.BaseRequestHandler):
                             target.enabled = False
                             target.acquisition_state = "aborted"
                             target.completed_generation = None
-                    result = server.instrument.execute(command)
+                    payload = _execute_guarded(server.instrument, command)
                     if fault is not None and fault.mode is TCPFaultMode.SOURCE_TRIP:
                         # Even if the injected command attempted OUTP ON, it
                         # must not override the simulated protection trip.
                         server.instrument.channels[cast(int, fault.channel)].enabled = False
-                    if result is None:
+                    if payload is None:
                         continue
-                    payload = result.encode("ascii") if isinstance(result, str) else result
                     # Definite-length binary waveform blocks are never decoded.
                     self.request.sendall(payload if payload.endswith(b"\n") else payload + b"\n")
         finally:
