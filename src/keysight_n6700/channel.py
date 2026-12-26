@@ -134,6 +134,8 @@ class _DriverProtocol(Protocol):
 
     def check_errors(self) -> None: ...
 
+    def _discard_earlier_errors(self, operation: str) -> None: ...
+
     def set_channel_enabled(self, channels: list[int], enabled: bool) -> None: ...
 
     def _begin_digitize(self, channel: int) -> None: ...
@@ -4723,6 +4725,49 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         if transfer_format not in {"auto", "ascii", "real32"}:
             raise DriverArgumentValueError(f"unknown waveform transfer format {transfer_format!r}")
 
+    @staticmethod
+    def _uses_real32(timing: DigitizeTiming, transfer_format: str) -> bool:
+        return transfer_format == "real32" or (
+            transfer_format == "auto" and timing.points >= 4096
+        )
+
+    def _discard_errors_before_fetch(self, timing: DigitizeTiming, transfer_format: str) -> None:
+        """Keep an older queued error from being blamed on the fetch's own writes (#89).
+
+        Call before the ``try`` that marks the capture UNKNOWN: if the queue
+        cannot be read, the finished capture stays fetchable. A fetch that
+        writes nothing leaves the queue alone.
+        """
+        previous = self._digitize_previous_format
+        restores_format = previous is not None and not previous.startswith("ASC")
+        if self._uses_real32(timing, transfer_format) or restores_format:
+            self._driver._discard_earlier_errors(f"digitizer fetch on channel {self.channel}")
+
+    def _restore_transfer_format(self, border: str, primary: BaseException | None) -> None:
+        """Return to ASCII and ``border``, trying each even if the other fails.
+
+        Failures are logged and listed in ``details["format_restore_failures"]``
+        of ``primary``, the transfer error being raised. Without one, the first
+        restore failure is raised.
+        """
+        failures: list[tuple[str, Exception]] = []
+        for command in ("FORM ASC", f"FORM:BORD {border}"):
+            try:
+                self._write(command)
+            except Exception as exc:
+                failures.append((command, exc))
+        if not failures:
+            return
+        report = [f"{command}: {type(exc).__name__}: {exc}" for command, exc in failures]
+        _log.warning(
+            "channel %s: array transfer format was not cleanly restored: %s", self.channel, report
+        )
+        error = primary if primary is not None else failures[0][1]
+        if isinstance(error, DriverError):
+            error.details["format_restore_failures"] = report
+        if primary is None:
+            raise error
+
     def _transfer_digitize_array(
         self,
         scpi_function: str,
@@ -4733,32 +4778,31 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
         The caller validates ``transfer_format`` first and restores the format afterwards.
         """
-        real32 = transfer_format == "real32" or (
-            transfer_format == "auto" and timing.points >= 4096
-        )
         payload_hash: str | None = None
         data_format: Literal["ascii", "real"] = "ascii"
         if not self._query("FORM?").strip().upper().startswith("ASC"):
             raise DriverOperationUncertainError("digitizer transfer format changed unexpectedly")
-        if real32:
+        if self._uses_real32(timing, transfer_format):
             previous_border = self._query("FORM:BORD?").strip().upper()
             if previous_border not in {"SWAP", "NORM"}:
                 raise DriverMalformedResponseError(
                     f"unsupported instrument byte order {previous_border!r}"
                 )
-            self._write("FORM:BORD SWAP")
-            self._write("FORM REAL")
             try:
+                # A rejected write may still have taken effect, so both are
+                # covered by the restore below.
+                self._write("FORM:BORD SWAP")
+                self._write("FORM REAL")
                 if not self._query("FORM?").strip().upper().startswith("REAL"):
                     raise DriverOperationUncertainError("instrument rejected REAL32 array format")
                 raw_bytes = self._driver._query_binary_scpi(
                     f"FETC:ARR:{scpi_function}? {self._chan}",
                     max_bytes=4 * timing.points,
                 )
-            finally:
-                # Always restore ASCII before ordinary text queries.
-                self._write("FORM ASC")
-                self._write(f"FORM:BORD {previous_border}")
+            except BaseException as primary:
+                self._restore_transfer_format(previous_border, primary)
+                raise
+            self._restore_transfer_format(previous_border, None)
             values = parse_digitize_real32(raw_bytes, expected_points=timing.points)
             payload_hash = hashlib.sha256(raw_bytes).hexdigest()
             data_format = "real"
@@ -4787,6 +4831,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
         self._validate_transfer_format(transfer_format)
         self._refuse_other_threads(f"FETC:ARR:VOLT? {self._chan}")
+        self._discard_errors_before_fetch(timing, transfer_format)
         results: list[ArrayMeasurement] = []
         try:
             if not self._query("FORM?").strip().upper().startswith("ASC"):
@@ -4849,6 +4894,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
         self._validate_transfer_format(transfer_format)
         self._refuse_other_threads(f"FETC:ARR:{scpi_function}? {self._chan}")
+        self._discard_errors_before_fetch(timing, transfer_format)
         try:
             values, data_format, payload_hash = self._transfer_digitize_array(
                 scpi_function, timing, transfer_format
