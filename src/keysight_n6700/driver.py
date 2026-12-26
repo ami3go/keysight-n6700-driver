@@ -22,7 +22,7 @@ from scpi_driver_core.scpi.parsers import parse_bool, parse_csv, parse_float, pa
 from scpi_driver_core.session import ScpiSession
 from scpi_driver_core.tracing.instrumented import InstrumentedTransport
 from scpi_driver_core.tracing.jsonl import JsonlTraceSink
-from scpi_driver_core.tracing.observer import TraceObserver, Tracer
+from scpi_driver_core.tracing.observer import Tracer
 from scpi_driver_core.tracing.redaction import Redactor
 from scpi_driver_core.transport.base import Transport
 from scpi_driver_core.transport.models import ReplayPolicy, TransportState
@@ -38,6 +38,7 @@ from .base import (
     ConnectionInfo,
     DriverMetadata,
     SessionState,
+    TransportBuild,
 )
 from .capability_model import CapabilityDiscoveryMixin, capability
 from .channel import BaseChannel, ElectronicLoadChannel, PowerSupplyChannel, SMUChannel
@@ -243,7 +244,6 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._auto_shutdown_on_disconnect = True
         self._strict_error_checking = True
         self._default_timeout_s: float | None = None
-        self._tracers: dict[str, tuple[Tracer, JsonlTraceSink | None]] = {}
         self._raw_scpi_guard: ConfirmationGuard | None = None
         self._last_shutdown: dict[str, ShutdownResult] = {}
         self._digitize_leases = AcquisitionCoordinator()
@@ -295,8 +295,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             self._digitize_leases.require_typed_access(key, command)
 
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
-        # Called by base._connect_session while holding the global registry
-        # lock AND old alias's operation lock, immediately before teardown.
+        # Called by base._connect_session while holding the alias's operation
+        # lock, immediately before teardown.
         self._reconcile_terminal_transport_lease(alias)
         self._digitize_leases.require_idle(alias, "session replacement")
 
@@ -400,7 +400,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def _build_transport(
         self, *, alias: str, resource: str, connection_type: str, **options: Any
-    ) -> Transport:
+    ) -> TransportBuild:
         trace = options.pop("protocol_trace", None)
         redactor: Redactor | None = options.pop("protocol_trace_redactor", None)
         port = options.pop("port", 5025)
@@ -430,33 +430,20 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             raise DriverArgumentValueError(f"unsupported transport options: {sorted(options)}")
 
         if trace is None:
-            return transport
-        observer: TraceObserver
-        owned_sink: JsonlTraceSink | None
+            return TransportBuild(transport)
         if isinstance(trace, (str, Path)):
-            owned_sink = JsonlTraceSink(trace)
-            observer = owned_sink
-        else:
-            owned_sink = None
-            observer = trace
-        tracer = Tracer(observer, redactor=redactor)
-        self._tracers[alias] = (tracer, owned_sink)
-        return InstrumentedTransport(transport, tracer)
-
-    def _get_tracer(self, alias: str) -> Tracer | None:
-        entry = self._tracers.get(alias)
-        return entry[0] if entry is not None else None
+            sink = JsonlTraceSink(trace)
+            tracer = Tracer(sink, redactor=redactor)
+            return TransportBuild(InstrumentedTransport(transport, tracer), tracer, sink.close)
+        # An observer instance is the caller's to close.
+        tracer = Tracer(trace, redactor=redactor)
+        return TransportBuild(InstrumentedTransport(transport, tracer), tracer)
 
     def _on_disconnected(self, alias: str) -> None:
         discovery = self._discovery.pop(alias, None)
         if discovery is not None:
             for previous_channel in discovery.channels.values():
                 previous_channel._invalidate_discovery()
-        entry = self._tracers.pop(alias, None)
-        if entry is not None:
-            _tracer, owned_sink = entry
-            if owned_sink is not None:
-                owned_sink.close()
 
     def _validate_identity(self, identity: Mapping[str, str]) -> None:
         _refuse_scpi_error_identity(identity)
@@ -548,6 +535,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             reset_on_connect: send ``*RST`` after opening. Defaults to ``False``.
             clear_errors_on_connect: drain the error queue after opening. Defaults to ``False``.
             replace: allow replacing an existing session with the same alias.
+                Invalid arguments are rejected before the existing session is
+                touched. Otherwise it is shut down and closed before the new
+                one opens, so a failed open leaves the alias disconnected.
             protocol_trace: a path (or open ``TraceObserver``, such as
                 ``scpi_driver_core.tracing.observer.RecordingTraceObserver``)
                 to record every SCPI write/read at the transport boundary.
@@ -2647,8 +2637,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def shutdown_all(self, alias: str | None = None) -> ShutdownResult:
         key = self._resolve_alias(alias)
-        entry = self._entry(key)
-        with entry.lock:
+        with self._alias_lock(key):
+            entry = self._entry(key)  # under the lock: a replace may have just finished
             installed = self._discovery.get(key, _AliasDiscovery()).channels
             # No error-queue I/O until the outputs are off: a slow or failing
             # SYST:ERR? must not delay OUTP OFF.
