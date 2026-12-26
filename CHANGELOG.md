@@ -7,6 +7,14 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+`n6700ctl` changes only the channels the command targets (#65). `output-off --channels 1` used to switch off every
+channel when the session closed, and a read-only command (`idn`, `discover`, `measure`, `errors`, `capabilities`)
+switched off every output if connecting failed part way. The shutdown on disconnect is now decided before the first
+I/O and is kept only for `shutdown-all` and `output-off` on all channels (its default). `output-off` naming a channel
+that is not installed now reports it and exits 2 instead of skipping it silently, and an empty or malformed
+`--channels` list is refused before connecting. The library default is unchanged: `N6700` still shuts down on
+disconnect.
+
 An `*IDN?` answered with a SCPI error tuple is reported as that error, never parsed as an identity. The virtual N6700's busy denial to a second client (`-380,"Simulator busy"`) is now a retryable `DriverDeviceBusyError` (`LPDS-DEV-007`, `Retryable=yes`, `Recovery=RETRY_ALLOWED`). It used to be `unsupported manufacturer in *IDN? response: '-380'` (`LPDS-DEV-005`, not retryable). Any other error tuple is a `DriverIdentityError` (`LPDS-DEV-003`) that names the error. A physical N6700 accepts up to six simultaneous LAN connections and does not answer a second client this way.
 
 With a measurement coupling set, an electronic-load channel whose input is OFF now reports the coupled terminal voltage (the DUT's open-circuit output) for `MEAS:VOLT?` instead of 0 V; its current and power stay 0. A powered DUT with the load off was previously unreadable, which made test bodies that check the output before enabling the load fail.

@@ -13,6 +13,10 @@
   `set_auto_shutdown_on_disconnect(False)` was called — use that only when
   another safety controller (external interlock, a bench manager) already
   owns output state.
+- `n6700ctl` changes only the channels a command targets: closing its session
+  does not switch off other channels, even when connecting fails. Only
+  `shutdown-all` and `output-off` on all channels (its default) keep the
+  shutdown on disconnect.
 - Electronic-load SCPI commands are refused for a real module unless its
   model matches `keysight_n6700.module_capabilities.LOAD_PREFIXES`
   (currently `N679x` — N6791A/N6792A, per the official Keysight
