@@ -4032,7 +4032,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
         ``function="both"`` enables voltage and current in one acquisition
         (modules with ``supports_simultaneous_vi``); fetch both arrays with
-        ``fetch_digitized_arrays``.
+        ``fetch_digitized_arrays``. Each enabled function uses ``points`` of
+        the mainframe's shared 524288-point memory, so ``"both"`` allows at
+        most 262144 points, and less while other channels hold part of it.
 
         ``offset_points`` moves the acquisition window relative to the
         trigger: negative values capture pre-trigger samples, positive values
@@ -4066,6 +4068,13 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverArgumentValueError(f"points must be >= 1, got {points}")
         if points > 512 * 1024:
             raise DriverArgumentValueError(f"points must be <= 524288, got {points}")
+        if function == "both" and points > 512 * 1024 // 2:
+            # Best case only; _verify_digitize_shared_memory still checks the
+            # budget against what other channels have claimed.
+            raise DriverArgumentValueError(
+                "points must be <= 262144 for function='both' (voltage and current share "
+                f"the mainframe's 524288-point memory), got {points}"
+            )
         if offset_points < -(points - 1) or offset_points > 2_000_000_000:
             raise DriverArgumentValueError(
                 f"offset_points must be within {-points + 1}..2000000000 for {points} points, "
@@ -4643,15 +4652,22 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self._acquisition.aborted()
         self._driver._end_digitize(self.channel)
 
+    @staticmethod
+    def _validate_transfer_format(transfer_format: str) -> None:
+        """Reject a bad argument before any I/O, so the finished capture stays fetchable."""
+        if transfer_format not in {"auto", "ascii", "real32"}:
+            raise DriverArgumentValueError(f"unknown waveform transfer format {transfer_format!r}")
+
     def _transfer_digitize_array(
         self,
         scpi_function: str,
         timing: DigitizeTiming,
         transfer_format: str,
     ) -> tuple[tuple[float, ...], Literal["ascii", "real"], str | None]:
-        """Transfer one FETCh:ARRay buffer; caller restores the format afterwards."""
-        if transfer_format not in {"auto", "ascii", "real32"}:
-            raise DriverArgumentValueError(f"unknown waveform transfer format {transfer_format!r}")
+        """Transfer one FETCh:ARRay buffer.
+
+        The caller validates ``transfer_format`` first and restores the format afterwards.
+        """
         real32 = transfer_format == "real32" or (
             transfer_format == "auto" and timing.points >= 4096
         )
@@ -4704,6 +4720,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         timing = self._digitize_timing
         if timing is None:
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
+        self._validate_transfer_format(transfer_format)
         results: list[ArrayMeasurement] = []
         try:
             if not self._query("FORM?").strip().upper().startswith("ASC"):
@@ -4752,10 +4769,6 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             )
         self._acquisition.require(AcquisitionState.COMPLETE, AcquisitionState.FETCHED)
         if self._digitize_function == "both":
-            if resolved not in {"voltage", "current"}:
-                raise DriverArgumentValueError(
-                    "both functions were configured: use fetch_digitized_arrays()"
-                )
             raise DriverArgumentValueError(
                 "both functions were configured: use fetch_digitized_arrays() "
                 "so voltage and current come from one acquisition"
@@ -4768,6 +4781,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         timing = self._digitize_timing
         if timing is None:
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
+        self._validate_transfer_format(transfer_format)
         try:
             values, data_format, payload_hash = self._transfer_digitize_array(
                 scpi_function, timing, transfer_format

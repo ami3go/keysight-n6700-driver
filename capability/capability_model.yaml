@@ -1091,6 +1091,25 @@ capabilities:
     python_method: fetch_digitized_array
     canonical_method: fetch_digitized_array
     aliases: []
+- capability_id: waveform.digitize.fetch_simultaneous
+  display_name: Fetch Digitized Arrays
+  description: Read voltage and current arrays from one acquisition and release ownership.
+  category: waveform
+  standard: true
+  risk_level: low
+  mutating: true
+  may_energize_or_sink_power: false
+  preconditions:
+  - Current acquisition configured with function="both" and completed.
+  postconditions: []
+  side_effects: []
+  support:
+    state: supported
+    confidence: declared
+  binding:
+    python_method: fetch_digitized_arrays
+    canonical_method: fetch_digitized_arrays
+    aliases: []
 - capability_id: safety.output.disable_all
   display_name: Safe Shutdown
   description: ''

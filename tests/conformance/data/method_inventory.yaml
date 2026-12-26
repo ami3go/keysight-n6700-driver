@@ -365,9 +365,9 @@ methods:
   canonical_method: configure_digitize_verified
   aliases: []
   implementation_target: keysight_n6700.driver.N6700.configure_digitize_verified
-  signature: 'configure_digitize_verified(self, channel: ''int'', function: "Literal[''voltage'', ''current'']",
-    *, points: ''int'', interval_s: ''float'', offset_points: ''int'' = 0, alias: ''str | None'' = None)
-    -> ''DigitizeTiming'''
+  signature: 'configure_digitize_verified(self, channel: ''int'', function: "Literal[''voltage'', ''current'',
+    ''both'']", *, points: ''int'', interval_s: ''float'', offset_points: ''int'' = 0, alias: ''str |
+    None'' = None) -> ''DigitizeTiming'''
   required_arguments:
   - channel
   - function
