@@ -56,6 +56,10 @@ client lock.
   lock or perform instrument I/O while holding it, so one slow or unreachable
   instrument cannot block another alias.
 
+`connect(replace=True)` builds the new, unopened session first, so invalid
+arguments or an active acquisition are rejected with the old session untouched.
+Only then is the old session shut down and closed, and the new one opened.
+
 A session is published under its alias only after it has opened and its identity
 was accepted.
 
@@ -66,9 +70,9 @@ rather than reimplementing them:
 
 - **Tracing** — `connect(protocol_trace=...)` wraps the built transport in
   `InstrumentedTransport`, which emits one `Tracer` event per write/read/
-  open/close. `N6700._get_tracer`/`_on_disconnected` (overriding `base.py`
-  hooks of the same name) hand the tracer to `ScpiSession` for context and
-  close an owned `JsonlTraceSink` on disconnect.
+  open/close. `N6700._build_transport` returns a `TransportBuild` carrying the
+  tracer, handed to `ScpiSession` for context, and a `release` callback that
+  closes an owned `JsonlTraceSink` when that session ends.
 - **Polling** — `wait_for_voltage_in_range`/`wait_for_current_in_range` call
   `scpi_driver_core.execution.polling.poll_until` rather than a hand-rolled
   loop; this is also why the Robot Framework adapter no longer contains its

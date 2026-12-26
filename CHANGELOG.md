@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+`connect(replace=True)` with invalid arguments (port, resource, connection type, timeout, simulator options, unwritable trace path) is now rejected before the existing session is touched (#71). It used to switch every output off and drop the alias first. A replacement that passes validation but then fails to open still leaves the alias disconnected with its outputs off.
+
 `connect(replace=True)` racing `disconnect()`/`disconnect_all()` on the same alias no longer deadlocks (#64). The lock order is now alias lock, then registry lock, and the registry lock is never held across instrument I/O, so a slow or unreachable instrument no longer blocks connecting, disconnecting or listing other aliases. An alias is listed only once its session has opened and its identity was accepted; until then calls on it raise `DriverPreconditionError`. `shutdown_all()` and `reconnect()` calls that waited out a replacement now act on the new session instead of the closed one.
 
 An `*IDN?` answered with a SCPI error tuple is reported as that error, never parsed as an identity. The virtual N6700's busy denial to a second client (`-380,"Simulator busy"`) is now a retryable `DriverDeviceBusyError` (`LPDS-DEV-007`, `Retryable=yes`, `Recovery=RETRY_ALLOWED`). It used to be `unsupported manufacturer in *IDN? response: '-380'` (`LPDS-DEV-005`, not retryable). Any other error tuple is a `DriverIdentityError` (`LPDS-DEV-003`) that names the error. A physical N6700 accepts up to six simultaneous LAN connections and does not answer a second client this way.
