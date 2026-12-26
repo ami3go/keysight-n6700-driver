@@ -23,6 +23,8 @@ Configure One Channel
   N6700` / suite teardown attempt a best-effort shutdown first.
 - `strict_errors=True` (default) makes mutating keywords check the SCPI
   error queue afterward and fail the keyword if the instrument reported one.
+  `strict_errors=False` turns off only this extra check: the driver still
+  verifies its own typed writes (`settings.safety.strict_error_checking`).
 - The adapter has no device logic: every keyword is a thin translation of a
   `keysight_n6700.N6700` public method — see
   [`adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py`](../adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py)

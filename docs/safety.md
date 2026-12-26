@@ -13,6 +13,17 @@
   `set_auto_shutdown_on_disconnect(False)` was called — use that only when
   another safety controller (external interlock, a bench manager) already
   owns output state.
+- Typed writes are verified by default (`settings.safety.strict_error_checking`,
+  `set_strict_error_checking()`): the driver reads the SCPI error queue after
+  each write and raises `DriverCommandRejectedError` if it holds anything. That
+  includes an error left by an earlier raw command, so call `check_errors()`
+  or `drain_errors()` after `write_scpi()`. The command has already been sent
+  when the error is raised, so an output-off still takes effect. Turning the
+  check off means a rejected limit or protection setting goes unnoticed; it
+  does not turn off the digitizer lease.
+- `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
+  error queue. Errors queued earlier are logged, and do not make a shutdown with
+  outputs read back OFF fail; an abort the instrument rejects does.
 - Electronic-load SCPI commands are refused for a real module unless its
   model matches `keysight_n6700.module_capabilities.LOAD_PREFIXES`
   (currently `N679x` — N6791A/N6792A, per the official Keysight

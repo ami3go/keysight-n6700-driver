@@ -33,7 +33,7 @@ for one is documented.
 | `settings.transport.port` | raw-TCP port, default 5025 |
 | `settings.timeouts.communication_timeout_s` | default session timeout |
 | `settings.safety.auto_shutdown_on_disconnect` | best-effort shutdown before disconnect |
-| `settings.safety.strict_error_checking` | reserved for a future release |
+| `settings.safety.strict_error_checking` | default `true`: read the SCPI error queue after every typed write and raise `DriverCommandRejectedError` if it holds an error. `false` skips that check only; the digitizer lease applies either way. See [Safety](safety.md) |
 | `settings.device.supported_manufacturers` | accepted `*IDN?` manufacturer strings |
 | `settings.device.discover_modules_on_connect` | run `discover_modules()` automatically |
 

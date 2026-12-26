@@ -23,7 +23,7 @@
     },
     "safety": {
       "auto_shutdown_on_disconnect": true,
-      "strict_error_checking": false
+      "strict_error_checking": true
     },
     "device": {
       "supported_manufacturers": [
