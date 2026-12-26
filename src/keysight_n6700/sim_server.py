@@ -267,7 +267,11 @@ class SimulatorTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
     def server_close(self) -> None:
         self.stopping.set()
-        self.identity_server.server_close()
+        # socketserver calls this from a failed server_bind() before the
+        # identity server exists; do not mask the bind error.
+        identity_server = getattr(self, "identity_server", None)
+        if identity_server is not None:
+            identity_server.server_close()
         super().server_close()
 
 

@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
@@ -22,7 +22,7 @@ from scpi_driver_core.scpi.parsers import parse_bool, parse_csv, parse_float, pa
 from scpi_driver_core.session import ScpiSession
 from scpi_driver_core.tracing.instrumented import InstrumentedTransport
 from scpi_driver_core.tracing.jsonl import JsonlTraceSink
-from scpi_driver_core.tracing.observer import TraceObserver, Tracer
+from scpi_driver_core.tracing.observer import Tracer
 from scpi_driver_core.tracing.redaction import Redactor
 from scpi_driver_core.transport.base import Transport
 from scpi_driver_core.transport.models import ReplayPolicy, TransportState
@@ -38,6 +38,7 @@ from .base import (
     ConnectionInfo,
     DriverMetadata,
     SessionState,
+    TransportBuild,
 )
 from .capability_model import CapabilityDiscoveryMixin, capability
 from .channel import BaseChannel, ElectronicLoadChannel, PowerSupplyChannel, SMUChannel
@@ -132,7 +133,8 @@ class _AliasFacade:
     """Bind the channel API to one normalized session alias.
 
     Typed operations intentionally use the driver's private I/O path. The
-    public raw-SCPI confirmation guard applies only to explicit raw calls.
+    public raw-SCPI confirmation guard applies only to explicit raw calls; the
+    digitizer lease applies to both.
     """
 
     def __init__(self, driver: N6700, alias: str) -> None:
@@ -177,6 +179,9 @@ class _AliasFacade:
 
     def _end_digitize(self, channel: int) -> None:
         self._driver._end_digitize(channel, alias=self._alias)
+
+    def _require_digitize_access(self, command: str) -> None:
+        self._driver._require_digitize_access(command, alias=self._alias)
 
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes:
         return self._driver._query_binary_scpi(command, max_bytes=max_bytes, alias=self._alias)
@@ -240,7 +245,6 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._auto_shutdown_on_disconnect = True
         self._strict_error_checking = True
         self._default_timeout_s: float | None = None
-        self._tracers: dict[str, tuple[Tracer, JsonlTraceSink | None]] = {}
         self._raw_scpi_guard: ConfirmationGuard | None = None
         self._last_shutdown: dict[str, ShutdownResult] = {}
         self._digitize_leases = AcquisitionCoordinator()
@@ -284,9 +288,18 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         with self._entry(key).lock:
             self._digitize_leases.release(key, channel)
 
+    def _require_digitize_access(self, command: str, alias: str | None = None) -> None:
+        """Refuse ``command`` now, without I/O, if another thread owns a capture."""
+        key = self._resolve_alias(alias)
+        entry = self._entry(key)
+        with entry.lock:
+            if entry.session.transport.state in {TransportState.FAULTED, TransportState.CLOSED}:
+                return  # The I/O that follows reports the fault; a stale lease must not mask it.
+            self._digitize_leases.require_typed_access(key, command)
+
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
-        # Called by base._connect_session while holding the global registry
-        # lock AND old alias's operation lock, immediately before teardown.
+        # Called by base._connect_session while holding the alias's operation
+        # lock, immediately before teardown.
         self._reconcile_terminal_transport_lease(alias)
         self._digitize_leases.require_idle(alias, "session replacement")
 
@@ -390,7 +403,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def _build_transport(
         self, *, alias: str, resource: str, connection_type: str, **options: Any
-    ) -> Transport:
+    ) -> TransportBuild:
         trace = options.pop("protocol_trace", None)
         redactor: Redactor | None = options.pop("protocol_trace_redactor", None)
         port = options.pop("port", 5025)
@@ -420,33 +433,20 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             raise DriverArgumentValueError(f"unsupported transport options: {sorted(options)}")
 
         if trace is None:
-            return transport
-        observer: TraceObserver
-        owned_sink: JsonlTraceSink | None
+            return TransportBuild(transport)
         if isinstance(trace, (str, Path)):
-            owned_sink = JsonlTraceSink(trace)
-            observer = owned_sink
-        else:
-            owned_sink = None
-            observer = trace
-        tracer = Tracer(observer, redactor=redactor)
-        self._tracers[alias] = (tracer, owned_sink)
-        return InstrumentedTransport(transport, tracer)
-
-    def _get_tracer(self, alias: str) -> Tracer | None:
-        entry = self._tracers.get(alias)
-        return entry[0] if entry is not None else None
+            sink = JsonlTraceSink(trace)
+            tracer = Tracer(sink, redactor=redactor)
+            return TransportBuild(InstrumentedTransport(transport, tracer), tracer, sink.close)
+        # An observer instance is the caller's to close.
+        tracer = Tracer(trace, redactor=redactor)
+        return TransportBuild(InstrumentedTransport(transport, tracer), tracer)
 
     def _on_disconnected(self, alias: str) -> None:
         discovery = self._discovery.pop(alias, None)
         if discovery is not None:
             for previous_channel in discovery.channels.values():
                 previous_channel._invalidate_discovery()
-        entry = self._tracers.pop(alias, None)
-        if entry is not None:
-            _tracer, owned_sink = entry
-            if owned_sink is not None:
-                owned_sink.close()
 
     def _validate_identity(self, identity: Mapping[str, str]) -> None:
         _refuse_scpi_error_identity(identity)
@@ -538,6 +538,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             reset_on_connect: send ``*RST`` after opening. Defaults to ``False``.
             clear_errors_on_connect: drain the error queue after opening. Defaults to ``False``.
             replace: allow replacing an existing session with the same alias.
+                Invalid arguments are rejected before the existing session is
+                touched. Otherwise it is shut down and closed before the new
+                one opens, so a failed open leaves the alias disconnected.
             protocol_trace: a path (or open ``TraceObserver``, such as
                 ``scpi_driver_core.tracing.observer.RecordingTraceObserver``)
                 to record every SCPI write/read at the transport boundary.
@@ -591,6 +594,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._discovery[key] = _AliasDiscovery()
         try:
             if reset_on_connect:
+                if clear_errors_on_connect:
+                    # An old error must not make the checked *RST look rejected.
+                    self.clear_device_errors(alias=key)
                 self.reset_device(alias=key)
             if clear_errors_on_connect:
                 self.clear_device_errors(alias=key)
@@ -663,12 +669,12 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def _write(self, command: str, *, alias: str | None, operation: str) -> None:
         key = self._resolve_alias(alias)
         timeout = self._io_timeout(key)
-        self._execute_operation(
-            operation,
-            lambda session: session.client.write(command, timeout_s=timeout),
-            alias=key,
-            required_states=_CONNECTED_STATES,
-        )
+
+        def action(session: ScpiSession) -> None:
+            self._digitize_leases.require_typed_access(key, command)
+            session.client.write(command, timeout_s=timeout)
+
+        self._execute_operation(operation, action, alias=key, required_states=_CONNECTED_STATES)
 
     def _query(
         self,
@@ -678,7 +684,13 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         operation: str,
         retry_attempts: int = 1,
         retry_delay_s: float = 0.0,
+        confirms_output_off: bool = False,
     ) -> str:
+        """Send a typed query. ``confirms_output_off`` skips the digitizer lease.
+
+        Only the ``*OPC?`` that follows an output-off may set it: any thread
+        may switch an output off during a capture and must be able to verify it.
+        """
         key = self._resolve_alias(alias)
         timeout = self._io_timeout(key)
         retry_policy = (
@@ -687,16 +699,19 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             else None
         )
         replay_policy = ReplayPolicy.SAFE if retry_policy is not None else ReplayPolicy.NEVER
-        return self._execute_operation(
-            operation,
-            lambda session: session.client.query(
+
+        def action(session: ScpiSession) -> str:
+            if not confirms_output_off:
+                self._digitize_leases.require_typed_access(key, command)
+            return session.client.query(
                 command,
                 timeout_s=timeout,
                 replay_policy=replay_policy,
                 retry_policy=retry_policy,
-            ),
-            alias=key,
-            required_states=_CONNECTED_STATES,
+            )
+
+        return self._execute_operation(
+            operation, action, alias=key, required_states=_CONNECTED_STATES
         )
 
     def _require_raw_allowed(self, operation: str) -> None:
@@ -715,7 +730,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
         def action(session: ScpiSession) -> None:
             with self._digitize_leases.command(self._resolve_alias(alias), command):
-                session.client.write(command)
+                session.client.write(command, timeout_s=self._io_timeout(alias))
 
         self._execute_operation(
             "write_scpi", action, alias=alias, required_states=_CONNECTED_STATES
@@ -755,7 +770,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         def action(session: ScpiSession) -> str:
             with self._digitize_leases.command(self._resolve_alias(alias), command):
                 return session.client.query(
-                    command, replay_policy=replay_policy, retry_policy=retry_policy
+                    command,
+                    replay_policy=replay_policy,
+                    retry_policy=retry_policy,
+                    timeout_s=self._io_timeout(alias),
                 )
 
         response = self._execute_operation(
@@ -771,16 +789,22 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         alias: str | None = None,
         operation: str = "write",
     ) -> None:
-        """Write and drain the SCPI error queue under the same client lock."""
+        """Write and drain the SCPI error queue under the same client lock.
+
+        Any queued error raises ``DriverCommandRejectedError``, including one
+        left by an earlier command. The command has already been sent by then,
+        so an output-off still takes effect. ``set_strict_error_checking(False)``
+        skips only the error-queue check: the digitizer lease always applies.
+        """
         key = self._resolve_alias(alias)
-        if not self._strict_error_checking:
-            self._write(command, alias=key, operation=operation)
-            return
+        strict = self._strict_error_checking
         timeout = self._io_timeout(key)
 
         def action(session: ScpiSession) -> None:
             with self._digitize_leases.command(key, command), session.client.operation_lock():
                 session.client.write(command, timeout_s=timeout)
+                if not strict:
+                    return
                 errors = ScpiErrorQueue(client=session.client).drain(timeout_s=timeout)
             if errors:
                 raise DriverCommandRejectedError(
@@ -806,7 +830,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         def action(session: ScpiSession) -> bytes:
             with self._digitize_leases.command(self._resolve_alias(alias), command):
                 return session.client.query_binary_block(
-                    command, maximum_size=max_bytes, consume_terminator=True
+                    command,
+                    maximum_size=max_bytes,
+                    consume_terminator=True,
+                    timeout_s=self._io_timeout(alias),
                 )
 
         payload = self._execute_operation(
@@ -1998,7 +2025,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self.write_checked(
             f"OUTP {format_bool(enabled)},{chanlist}", alias=key, operation=operation
         )
-        self._query("*OPC?", alias=key, operation=operation)
+        self._query("*OPC?", alias=key, operation=operation, confirms_output_off=not enabled)
         response = self._query(f"OUTP? {chanlist}", alias=key, operation=operation)
         try:
             states = [parse_bool(item) for item in parse_csv(response)]
@@ -2619,21 +2646,16 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def shutdown_all(self, alias: str | None = None) -> ShutdownResult:
         key = self._resolve_alias(alias)
-        entry = self._entry(key)
-        with entry.lock:
+        with self._alias_lock(key):
+            entry = self._entry(key)  # under the lock: a replace may have just finished
             installed = self._discovery.get(key, _AliasDiscovery()).channels
-            abort_errors: dict[int, str] = {}
-            for ch_num in sorted(installed):
-                try:
-                    ch = self.channel(ch_num, alias=key)
-                    if isinstance(ch, ElectronicLoadChannel):
-                        ch._emergency_abort_load_transient()
-                    elif isinstance(ch, PowerSupplyChannel):
-                        ch._emergency_abort_voltage_transient()
-                except Exception as exc:
-                    abort_errors[ch_num] = f"transient abort failed: {exc}"
-
+            # No error-queue I/O until the outputs are off: a slow or failing
+            # SYST:ERR? must not delay OUTP OFF.
+            abort_errors = self._abort_transients(installed, alias=key, checked=False)
             result = self._shutdown_session(key, entry.session)
+            if self._strict_error_checking:
+                unconfirmed = self._confirm_transient_aborts(installed, alias=key)
+                abort_errors = {**unconfirmed, **abort_errors}
             if abort_errors:
                 merged: list[ShutdownChannelResult] = []
                 for item in result.results:
@@ -2647,6 +2669,41 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 result = ShutdownResult(tuple(merged))
             self._last_shutdown[key] = result
         return result
+
+    def _abort_transients(
+        self, channels: Iterable[int], *, alias: str, checked: bool
+    ) -> dict[int, str]:
+        failures: dict[int, str] = {}
+        for ch_num in sorted(channels):
+            try:
+                ch = self.channel(ch_num, alias=alias)
+                if isinstance(ch, ElectronicLoadChannel):
+                    ch._emergency_abort_load_transient(checked=checked)
+                elif isinstance(ch, PowerSupplyChannel):
+                    ch._emergency_abort_voltage_transient(checked=checked)
+            except Exception as exc:
+                failures[ch_num] = f"transient abort failed: {exc}"
+        return failures
+
+    def _confirm_transient_aborts(self, channels: Iterable[int], *, alias: str) -> dict[int, str]:
+        """After output-off, find out whether any unchecked abort was rejected.
+
+        The queue may also hold errors that predate the shutdown and say
+        nothing about it. If it is not empty, log it and repeat the idempotent
+        aborts checked: with a clean queue, a new error belongs to the abort.
+        """
+        try:
+            errors = self.drain_errors(alias=alias)
+        except Exception as exc:
+            return dict.fromkeys(channels, f"transient abort not verified: {exc}")
+        if not errors:
+            return {}
+        _log.warning(
+            "SCPI errors queued before or during shutdown of %r: %s",
+            alias,
+            [(item.code, item.message) for item in errors],
+        )
+        return self._abort_transients(channels, alias=alias, checked=True)
 
     @capability(
         "safety.watchdog.enable",
