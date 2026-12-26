@@ -28,8 +28,10 @@
   would overwrite the captured buffer. Any thread can still switch an output or
   load input off and verify it, abort a transient, run `shutdown_all()`, read
   the output state, operation status and protection status, and drain the error
-  queue. The thread that owns the capture keeps its typed access, so it must not
-  call `measure_*` itself before fetching.
+  queue. The thread that owns the capture keeps its typed access except for
+  calls that would destroy the capture: `measure_*`, `wait_for_*_in_range()`
+  (both send `MEASure`) and `self_test()` (`*TST?` forces a reset) raise
+  `DriverResourceConflictError`. Fetch or abort the capture first.
 - `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
   error queue. Errors queued earlier are logged, and do not make a shutdown with
   outputs read back OFF fail; an abort the instrument rejects does.

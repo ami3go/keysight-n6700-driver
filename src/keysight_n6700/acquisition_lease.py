@@ -114,19 +114,35 @@ class AcquisitionCoordinator:
             )
         )
 
-    def require_typed_access(self, alias: str, command: str) -> None:
-        """Refuse a typed command from a thread that does not own the capture.
+    @staticmethod
+    def _overwrites_capture(cmd: str) -> bool:
+        # Every MEASure starts a new acquisition over the previous data, and
+        # *TST? forces an *RST. FETCh only reads the buffer.
+        return any(
+            re.match(r":?MEAS(?:URE)?:|\*TST\?", part.strip()) is not None
+            for part in cmd.split(";")
+        )
 
-        The owner keeps its typed access. Other threads may only send the
-        emergency commands and single-query status readbacks. Call this while
-        holding the alias operation lock, so a reservation cannot start
-        between the check and the I/O.
+    def require_typed_access(self, alias: str, command: str) -> None:
+        """Refuse a typed command that conflicts with a held capture.
+
+        The owner may send anything that cannot overwrite its own capture.
+        Other threads may only send the emergency commands and single-query
+        status readbacks. Call this while holding the alias operation lock, so
+        a reservation cannot start between the check and the I/O.
         """
         with self._lock:
             owner = self._owners.get(alias)
-            if owner is None or owner.thread_id == threading.get_ident():
-                return
+        if owner is None:
+            return
         normalized = " ".join(command.strip().upper().split())
+        if owner.thread_id == threading.get_ident():
+            if self._overwrites_capture(normalized):
+                raise DriverResourceConflictError(
+                    f"{command!r} would overwrite the capture held on channel {owner.channel}; "
+                    "fetch or abort it first"
+                )
+            return
         if (
             self._is_output_off(normalized)
             or self._is_emergency_abort(normalized)

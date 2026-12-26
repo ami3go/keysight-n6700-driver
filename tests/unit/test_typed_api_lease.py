@@ -14,7 +14,11 @@ import pytest
 
 from keysight_n6700 import N6700
 from keysight_n6700.acquisition import AcquisitionState
-from keysight_n6700.exceptions import DriverConnectionError, DriverResourceBusyError
+from keysight_n6700.exceptions import (
+    DriverConnectionError,
+    DriverResourceBusyError,
+    DriverResourceConflictError,
+)
 
 MODELS = {1: "N6751A", 2: "N6781A", 3: "N6791A", 4: "N6731B"}
 CAPTURE = 3
@@ -99,9 +103,73 @@ def test_owner_thread_keeps_its_typed_access(bench: N6700) -> None:
     _hold(bench)
     bench.set_dc_voltage(1.5, 1)
     assert bench.get_dc_voltage_setpoint(1) == pytest.approx(1.5)
-    assert isinstance(bench.measure_dc_voltage(1), float)
+    assert bench.get_output_state(1) is False
+    assert bench.load(CAPTURE).get_input() is False
+    assert bench.load(CAPTURE).get_protection_status().active is False
     assert bench.operation_complete() is True
+    bench.enable_output(1)
+    bench.disable_output(1)
+    bench.abort_voltage_transient(1)
+    assert bench.drain_errors() == []
     bench.abort_digitize(CAPTURE)
+
+
+# MEASure starts a new acquisition over the buffer; *TST? forces an *RST.
+OWNER_REFUSED: dict[str, Callable[[N6700], Any]] = {
+    "measure_dc_voltage": lambda d: d.measure_dc_voltage(CAPTURE),
+    "measure_dc_current": lambda d: d.measure_dc_current(CAPTURE),
+    "measure_dc_power": lambda d: d.measure_dc_power(CAPTURE),
+    "measure_power": lambda d: d.measure_power(CAPTURE),
+    "measure_other_channel": lambda d: d.measure_dc_voltage(1),
+    "measure_all": lambda d: d.measure_all(),
+    "channel_measure_voltage": lambda d: d.load(CAPTURE).measure_voltage(),
+    "channel_measure_current": lambda d: d.load(CAPTURE).measure_current(),
+    "channel_measure_power": lambda d: d.load(CAPTURE).measure_power(),
+    "channel_measure": lambda d: d.load(CAPTURE).measure(),
+    "wait_for_voltage_in_range": lambda d: d.wait_for_voltage_in_range(1, -1, 1, timeout_s=0.1),
+    "wait_for_current_in_range": lambda d: d.wait_for_current_in_range(1, -1, 1, timeout_s=0.1),
+    "self_test": lambda d: d.self_test(),
+}
+
+
+@pytest.mark.parametrize("name", OWNER_REFUSED)
+def test_owner_cannot_overwrite_its_own_capture(
+    bench: N6700, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _complete(bench)
+    sent = _sent(bench, monkeypatch)
+    with pytest.raises(DriverResourceConflictError) as typed:
+        OWNER_REFUSED[name](bench)
+    assert sent == []
+    with pytest.raises(DriverResourceConflictError) as raw:
+        bench.query_scpi("MEAS:VOLT? (@3)")
+    assert typed.value.code == raw.value.code
+    assert bench.load(CAPTURE).digitize_status.state is AcquisitionState.COMPLETE
+    assert len(bench.fetch_digitized_array(CAPTURE).values) == 10
+    OWNER_REFUSED[name](bench)  # released by the fetch
+
+
+def test_owner_can_measure_again_after_abort(bench: N6700) -> None:
+    _hold(bench)
+    with pytest.raises(DriverResourceConflictError):
+        bench.measure_dc_voltage(CAPTURE)
+    bench.abort_digitize(CAPTURE)
+    assert isinstance(bench.measure_dc_voltage(CAPTURE), float)
+    assert isinstance(bench.load(CAPTURE).measure().power_W, float)
+
+
+def test_owner_scalar_fetch_of_its_capture_still_works(bench: N6700) -> None:
+    """FETCh starts no acquisition and does not alter the buffer (N6705C guide)."""
+    _complete(bench)
+    assert isinstance(bench.load(CAPTURE).fetch_voltage(), float)
+    assert len(bench.fetch_digitized_array(CAPTURE).values) == 10
+
+
+@pytest.mark.parametrize("command", ["OUTP? (@1);:MEAS:VOLT? (@3)", "MEASURE:VOLTAGE? (@3)", "*tst?"])
+def test_owner_refusal_covers_other_spellings(bench: N6700, command: str) -> None:
+    _hold(bench)
+    with pytest.raises(DriverResourceConflictError):
+        bench._query(command, alias=None, operation="t")
 
 
 def test_other_thread_works_again_once_the_capture_is_released(bench: N6700) -> None:
