@@ -17,6 +17,7 @@ from scpi_driver_core.simulation.scripted import ScriptedScpiTransport
 from keysight_n6700 import (
     N6700,
     DriverArgumentValueError,
+    DriverCommandRejectedError,
     DriverOperationUncertainError,
     DriverPreconditionError,
     DriverUnsupportedOperationError,
@@ -184,9 +185,9 @@ def test_load_range_reads_each_quantity(bench) -> None:
 def test_current_limit_is_rejected_outside_voltage_priority(bench) -> None:
     load = bench.load(LOAD)
     load.set_load_mode("cp")
-    load.set_load_current_limit(0.5)
-    with pytest.raises(Exception, match="voltage priority"):
-        bench.check_errors()
+    with pytest.raises(DriverCommandRejectedError, match="voltage priority"):
+        load.set_load_current_limit(0.5)
+    bench.check_errors()  # the setter already consumed the error
 
 
 def test_non_cc_profile_requires_maximum_current(bench) -> None:

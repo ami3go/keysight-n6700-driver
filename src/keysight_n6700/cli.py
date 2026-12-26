@@ -9,8 +9,6 @@ from collections.abc import Sequence
 
 from .driver import N6700
 
-READ_ONLY = {"idn", "discover", "measure", "errors", "capabilities"}
-
 
 def _channels(text: str) -> list[int]:
     if text.lower() == "all":
@@ -18,14 +16,38 @@ def _channels(text: str) -> list[int]:
     return [int(item.strip()) for item in text.split(",") if item.strip()]
 
 
+def _off_channels(text: str) -> str:
+    """Refuse an unusable ``output-off`` list at parse time, before any connection."""
+    try:
+        channels = _channels(text)
+    except ValueError:
+        channels = []
+    if not channels:
+        raise argparse.ArgumentTypeError(f"expected 'all' or a list such as 1,2, got {text!r}")
+    return text
+
+
+def _targets_every_channel(args: argparse.Namespace) -> bool:
+    if args.cmd == "output-off":
+        return str(args.channels).lower() == "all"
+    return bool(args.cmd == "shutdown-all")
+
+
 def _open(args: argparse.Namespace) -> N6700:
+    inst = N6700()
+    # The driver's shutdown on disconnect switches off every channel, also when
+    # connect() itself fails. Closing a CLI session must not change a channel
+    # the user did not target, so decide this before the first I/O.
+    inst.set_auto_shutdown_on_disconnect(_targets_every_channel(args))
     if args.sim:
-        return N6700.connect_simulated()
-    if args.ethernet is not None:
-        return N6700.connect_ethernet(args.ethernet, port=args.port)
-    if args.resource is None:
+        inst.connect(connection_type="simulated")
+    elif args.ethernet is not None:
+        inst.connect(args.ethernet, connection_type="ethernet", port=args.port)
+    elif args.resource is not None:
+        inst.connect(args.resource, connection_type="visa")
+    else:
         raise SystemExit("--resource, --ethernet, or --sim is required")
-    return N6700.connect_visa(args.resource)
+    return inst
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -41,7 +63,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     measure = sub.add_parser("measure")
     measure.add_argument("--channels", default="all")
     off = sub.add_parser("output-off")
-    off.add_argument("--channels", default="all")
+    off.add_argument("--channels", default="all", type=_off_channels)
     sub.add_parser("shutdown-all")
     sub.add_parser("errors")
     sub.add_parser("capabilities")
@@ -49,11 +71,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     exit_code = 0
     with _open(args) as inst:
-        # Read-only monitoring must never change DUT power state merely because
-        # the CLI session closes.
-        if args.cmd in READ_ONLY:
-            inst.set_auto_shutdown_on_disconnect(False)
-
         if args.cmd == "idn":
             print(inst.idn())
         elif args.cmd == "discover":
@@ -65,7 +82,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = {channel: inst.channel(channel).measure().__dict__ for channel in channels}
             print(json.dumps(data, indent=2, default=str) if args.json else data)
         elif args.cmd == "output-off":
-            channels = [channel for channel in _channels(args.channels) if channel in inst.channels]
+            # A named channel that is not installed is reported below, not skipped.
+            channels = sorted(inst.channels) if _targets_every_channel(args) else _channels(args.channels)
             for channel in channels:
                 try:
                     inst.set_channel_enabled([channel], False)
