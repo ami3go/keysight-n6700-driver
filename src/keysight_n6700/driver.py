@@ -2396,14 +2396,18 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def configure_digitize(
         self,
         channel: int,
-        function: Literal["voltage", "current"],
+        function: Literal["voltage", "current", "both"],
         *,
         points: int,
         interval_s: float,
         offset_points: int = 0,
         alias: str | None = None,
     ) -> None:
-        """Select the measured quantity, sample interval, point count, and trigger offset for a buffered acquisition."""
+        """Select the measured quantity ("both" = simultaneous V and I), sample interval, point count, and trigger offset for a buffered acquisition.
+
+        ``"both"`` allows at most 262144 points: the two functions share the
+        mainframe's 524288-point memory, as do other channels.
+        """
         self.load(channel, alias=alias).configure_digitize(
             function, points=points, interval_s=interval_s, offset_points=offset_points
         )
@@ -2430,7 +2434,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def configure_digitize_verified(
         self,
         channel: int,
-        function: Literal["voltage", "current"],
+        function: Literal["voltage", "current", "both"],
         *,
         points: int,
         interval_s: float,
@@ -2602,6 +2606,27 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         """Retrieve validated buffered samples, using REAL32 for large captures by default."""
         return self.load(channel, alias=alias).fetch_digitized_array(
             function, transfer_format=transfer_format
+        )
+
+    @capability(
+        "waveform.digitize.fetch_simultaneous",
+        category="waveform",
+        risk_level="low",
+        mutating=True,
+        description="Read voltage and current arrays from one acquisition and release ownership.",
+        preconditions=('Current acquisition configured with function="both" and completed.',),
+        canonical_method="fetch_digitized_arrays",
+    )
+    def fetch_digitized_arrays(
+        self,
+        channel: int,
+        alias: str | None = None,
+        *,
+        transfer_format: Literal["auto", "ascii", "real32"] = "auto",
+    ) -> tuple[ArrayMeasurement, ArrayMeasurement]:
+        """Fetch (voltage, current) from one simultaneous ``configure_digitize("both")`` acquisition."""
+        return self.load(channel, alias=alias).fetch_digitized_arrays(
+            transfer_format=transfer_format
         )
 
     # -- protection / status --------------------------------------------------

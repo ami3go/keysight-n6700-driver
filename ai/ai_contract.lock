@@ -1,5 +1,5 @@
 {
-  "contract_sha256": "8f8cea9a86b9c811dcfa10439260f0d45d5148f9119b6a69cb1ea96a8ec4b782",
-  "generated_at": "2026-11-06T11:34:52.902316+00:00",
+  "contract_sha256": "6ee4f6b261d50003429a581e92ed8861e9f4f61bda3363c0ac973d2b0001e6fb",
+  "generated_at": "2026-12-26T11:23:01.799905+00:00",
   "generator": "scripts/generate_ai_contract.py"
 }
