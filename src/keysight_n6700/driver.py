@@ -247,10 +247,19 @@ def _refuse_scpi_error_identity(identity: Mapping[str, str]) -> None:
 
 
 class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
-    """Driver for N6700-family modular power systems."""
+    """Driver for N6700-family modular power systems.
 
-    def __init__(self, audit_log_path: str | Path | None = None) -> None:
-        super().__init__(_DRIVER_METADATA)
+    ``profile_dir`` is where named configuration profiles are saved and loaded
+    (default ``config/profiles``). A relative directory is resolved against the
+    working directory once, at construction.
+    """
+
+    def __init__(
+        self,
+        audit_log_path: str | Path | None = None,
+        profile_dir: str | Path | None = None,
+    ) -> None:
+        super().__init__(_DRIVER_METADATA, profile_dir=profile_dir)
         self._discovery: dict[str, _AliasDiscovery] = {}
         self._audit_log_path_explicitly_set = audit_log_path is not None
         self.audit_log_path = Path(audit_log_path) if audit_log_path else None

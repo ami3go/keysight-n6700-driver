@@ -13,6 +13,7 @@ from .exceptions import DriverConfigurationError
 
 _SCHEMA_RESOURCE = "config_schema.json"
 _DEFAULT_RESOURCE = "config_default.json"
+_DEFAULT_PROFILE_DIR = Path("config") / "profiles"
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
@@ -38,13 +39,37 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return merged
 
 
+def _difference(document: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+    """Return the parts of ``document`` that differ from ``base``.
+
+    The inverse of :func:`_deep_merge`: only objects are compared key by key;
+    a list or scalar that differs is kept whole. Equal sections are left out.
+    """
+    changed: dict[str, Any] = {}
+    for key, value in document.items():
+        if key not in base:
+            changed[key] = copy.deepcopy(value)
+        elif isinstance(value, dict) and isinstance(base[key], dict):
+            nested = _difference(value, base[key])
+            if nested:
+                changed[key] = nested
+        elif value != base[key]:
+            changed[key] = copy.deepcopy(value)
+    return changed
+
+
 class ConfigurationMixin:
     """LPDS-014 configuration methods with safe file handling."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, profile_dir: str | Path | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._configuration: dict[str, Any] = _read_resource(_DEFAULT_RESOURCE)
-        self._profile_dir = Path("config") / "profiles"
+        # Made absolute here so that a later chdir cannot move the profiles.
+        self._profile_dir = Path(
+            _DEFAULT_PROFILE_DIR if profile_dir is None else profile_dir
+        ).absolute()
 
     def _profile_path(self, name: str) -> Path:
         if not _PROFILE_RE.fullmatch(name) or name in {".", ".."}:
@@ -67,8 +92,23 @@ class ConfigurationMixin:
     def get_driver_configuration(
         self, scope: Literal["effective", "explicit"] = "effective"
     ) -> dict[str, Any]:
-        del scope
-        return copy.deepcopy(self._configuration)
+        """Return a copy of the driver configuration.
+
+        ``"effective"`` is the whole document. ``"explicit"`` keeps the
+        required top-level keys and only the settings that differ from the
+        packaged default; import it with ``mode="merge"`` into a driver that
+        has the default configuration to reproduce the effective one.
+        """
+        if scope not in ("effective", "explicit"):
+            raise DriverConfigurationError(
+                f"invalid configuration scope {scope!r}", code="LPDS-CFG-006"
+            )
+        document = copy.deepcopy(self._configuration)
+        if scope == "explicit":
+            document["settings"] = _difference(
+                document["settings"], self.get_driver_default_configuration()["settings"]
+            )
+        return document
 
     def validate_driver_configuration(
         self, configuration: dict[str, Any], mode: Literal["replace", "merge"] = "replace"

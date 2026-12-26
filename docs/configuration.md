@@ -9,7 +9,8 @@ default = driver.get_driver_default_configuration()
 driver.validate_driver_configuration(default)        # {"valid": True, "errors": []}
 driver.import_driver_configuration(default, apply=True)
 driver.export_driver_configuration("effective.json")
-driver.save_driver_configuration("bench_a")           # config/profiles/bench_a.json
+driver.export_driver_configuration("changes.json", scope="explicit")
+driver.save_driver_configuration("bench_a")           # <profile directory>/bench_a.json
 driver.load_driver_configuration("bench_a", apply=True)
 driver.reset_driver_configuration()
 ```
@@ -17,6 +18,43 @@ driver.reset_driver_configuration()
 The schema is mirrored at [`config/schema.json`](../config/schema.json); a
 default document lives at [`config/default.json`](../config/default.json),
 and an annotated example at [`config/example.json`](../config/example.json).
+
+## Profile directory
+
+`save_driver_configuration()` and `load_driver_configuration()` use one
+directory per driver instance, fixed when the driver is constructed:
+
+| `N6700(profile_dir=...)` | Directory |
+|---|---|
+| omitted or `None` | `config/profiles` under the working directory at construction |
+| relative path | that path under the working directory at construction |
+| absolute path | used as given |
+
+A later `os.chdir()` does not move it. Pass an absolute `profile_dir` when the
+working directory of the test runner is not under your control. The directory is
+created on the first save, and `save_driver_configuration()` returns the
+absolute path of the file it wrote.
+
+## Scope
+
+`get_driver_configuration()` and `export_driver_configuration()` take a `scope`:
+
+- `"effective"` (default): the whole configuration document.
+- `"explicit"`: only the settings that differ from the packaged default, plus
+  the required `lpds014_version`, `schema_version`, `driver` and `settings`
+  keys. With nothing changed, `settings` is `{}`. A list that differs is
+  included whole.
+
+Import an explicit document with `mode="merge"`, into a driver that still has
+the default configuration (a new one, or after `reset_driver_configuration()`),
+to get the same effective configuration back. The merge does not restore
+defaults over settings the target has already changed. A setting that is
+missing from the effective document is not listed, so the merge gives it its
+default value.
+
+Any other `scope` raises `DriverConfigurationError` (`LPDS-CFG-006`). Settings
+fixed by constructor arguments, such as `N6700(audit_log_path=...)`, are not
+part of the configuration document in either scope.
 
 ## Precedence
 

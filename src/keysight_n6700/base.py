@@ -167,7 +167,7 @@ class _AliasEntry:
 class BaseInstrument:
     """Connection lifecycle, state machine, locking, and operation execution."""
 
-    def __init__(self, metadata: DriverMetadata) -> None:
+    def __init__(self, metadata: DriverMetadata, **kwargs: Any) -> None:
         self._metadata = metadata
         self._registry = SessionRegistry()
         self._aliases: dict[str, _AliasEntry] = {}
@@ -176,7 +176,7 @@ class BaseInstrument:
         # instrument I/O while holding it, and never hold two alias locks.
         self._registry_lock = threading.RLock()
         self._alias_locks: dict[str, threading.RLock] = {}
-        super().__init__()
+        super().__init__(**kwargs)  # cooperative: keywords are for the mixins
 
     @property
     def metadata(self) -> DriverMetadata:
