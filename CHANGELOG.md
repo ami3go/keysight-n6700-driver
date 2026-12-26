@@ -7,6 +7,13 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+`n6700ctl` changes only the channels the command targets (#65). `output-off --channels 1` used to switch off every
+channel when the session closed, and a read-only command (`idn`, `discover`, `measure`, `errors`, `capabilities`)
+switched off every output if connecting failed part way. The shutdown on disconnect is now decided before the first
+I/O and is kept only for `shutdown-all` and `output-off` on all channels (its default). `output-off` naming a channel
+that is not installed now reports it and exits 2 instead of skipping it silently, and an empty or malformed
+`--channels` list is refused before connecting. The library default is unchanged: `N6700` still shuts down on
+disconnect.
 `set_voltage_setpoint(voltage_range=...)`, `set_current_limit(current_range=...)` and `SMUChannel.set_current_setpoint(current_range=...)` now apply the same energized-output range guard as `set_voltage_range()` / `set_current_range()` (#68). A call that would change the range while the output is ON raises `DriverUnsafeOperationError` (`LPDS-SAF-020`) and sends neither the range nor the setpoint. Pass the new `allow_output_glitch=True` keyword to accept the possible output dropout. Calls without a range, with the output OFF, or with the range already in effect still work.
 Robot keyword `Configure N6700 Power Supply Channel` no longer energizes the output before its settings are verified (#67). It reads the SCPI error queue after the setpoint, limit and protection writes, even with `strict_errors=False`, and only then enables the output through the verified path (`OUTP?` readback). A rejected setting leaves an OFF output OFF. If enabling fails, the keyword attempts output-off and notes the outcome on the error. OVP is written before the voltage, unless the voltage is being lowered. With `output=False` the output is switched off first, before the settings are written. All arguments are checked before anything is sent.
 

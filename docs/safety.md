@@ -19,6 +19,10 @@
   `set_auto_shutdown_on_disconnect(False)` was called — use that only when
   another safety controller (external interlock, a bench manager) already
   owns output state.
+- `n6700ctl` changes only the channels a command targets: closing its session
+  does not switch off other channels, even when connecting fails. Only
+  `shutdown-all` and `output-off` on all channels (its default) keep the
+  shutdown on disconnect.
 - Typed writes are verified by default (`settings.safety.strict_error_checking`,
   `set_strict_error_checking()`): the driver reads the SCPI error queue after
   each write and raises `DriverCommandRejectedError` if it holds anything. That
