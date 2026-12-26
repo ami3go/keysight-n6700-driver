@@ -177,6 +177,9 @@ class _AliasFacade:
     def _begin_digitize(self, channel: int) -> None:
         self._driver._begin_digitize(channel, alias=self._alias)
 
+    def _claim_digitize_abort(self, channel: int) -> None:
+        self._driver._claim_digitize_abort(channel, alias=self._alias)
+
     def _end_digitize(self, channel: int) -> None:
         self._driver._end_digitize(channel, alias=self._alias)
 
@@ -283,6 +286,31 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 )
             self._digitize_leases.begin(key, channel)
 
+    def _claim_digitize_abort(self, channel: int, alias: str | None = None) -> None:
+        self._digitize_leases.claim_abort(self._resolve_alias(alias), channel)
+
+    def _recover_abandoned_digitize(self, alias: str, operation: str) -> None:
+        """Before closing a session, abort a capture whose owner thread has exited.
+
+        The caller holds the alias lock. Closing goes ahead even if the abort
+        cannot be verified: nobody is left to use the buffer, and refusing
+        would also skip the shutdown that switches the outputs off.
+        """
+        channel = self._digitize_leases.adopt_abandoned(alias)
+        if channel is None:
+            return
+        try:
+            self.load(channel, alias=alias).abort_digitize()
+        except Exception as exc:
+            _log.warning(
+                "%s: abort of the abandoned capture on %r channel %s was not verified: %s",
+                operation,
+                alias,
+                channel,
+                exc,
+            )
+            self._digitize_leases.release(alias, channel)
+
     def _end_digitize(self, channel: int, alias: str | None = None) -> None:
         key = self._resolve_alias(alias)
         with self._entry(key).lock:
@@ -301,6 +329,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         # Called by base._connect_session while holding the alias's operation
         # lock, immediately before teardown.
         self._reconcile_terminal_transport_lease(alias)
+        self._recover_abandoned_digitize(alias, "session replacement")
         self._digitize_leases.require_idle(alias, "session replacement")
 
     def _on_terminal_transport_fault(self, alias: str, session: ScpiSession) -> None:
@@ -622,6 +651,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         key = self._resolve_alias(alias)
         with self._entry(key).lock:
             self._reconcile_terminal_transport_lease(key)
+            self._recover_abandoned_digitize(key, "disconnect")
             self._digitize_leases.require_idle(key, "disconnect")
             try:
                 self._disconnect_session(key, raise_on_error=True)
@@ -645,6 +675,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             try:
                 with self._entry(alias).lock:
                     self._reconcile_terminal_transport_lease(alias)
+                    self._recover_abandoned_digitize(alias, "disconnect_all")
                     self._digitize_leases.require_idle(alias, "disconnect_all")
                     self._disconnect_session(alias, raise_on_error=True)
             except BaseException as exc:

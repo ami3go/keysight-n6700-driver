@@ -3,9 +3,14 @@
 Coordinates in-process callers sharing *one N6700 instance*. The lease spans
 configuration through validated FETCH or confirmed ABORt, not just one I/O
 transaction. Independent controllers/processes must use an external lease.
+
+A lease belongs to the thread that began it. No other thread can take it while
+that thread is alive. Once the thread has exited, another thread may adopt the
+lease, but only to abort the capture and release it.
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from collections.abc import Iterator
@@ -14,11 +19,50 @@ from dataclasses import dataclass
 
 from .exceptions import DriverResourceBusyError, DriverResourceConflictError
 
+_log = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class AcquisitionOwner:
     channel: int
+    thread: threading.Thread
     thread_id: int
+
+    @classmethod
+    def current(cls, channel: int) -> AcquisitionOwner:
+        return cls(channel, threading.current_thread(), threading.get_ident())
+
+    @property
+    def is_current_thread(self) -> bool:
+        # The id alone is not enough: CPython reuses the id of an exited thread.
+        if self.thread_id != threading.get_ident():
+            return False
+        current = threading.current_thread()
+        # A thread Python did not start may get a new placeholder per callback.
+        return current is self.thread or (
+            isinstance(current, threading._DummyThread)
+            and isinstance(self.thread, threading._DummyThread)
+        )
+
+    @property
+    def is_abandoned(self) -> bool:
+        """Whether the owning thread is known to have exited.
+
+        Python cannot observe the exit of a thread it did not start (for
+        example a native GUI or C callback thread), so such an owner is never
+        reported as abandoned.
+        """
+        return (
+            not self.is_current_thread
+            and not isinstance(self.thread, threading._DummyThread)
+            and not self.thread.is_alive()
+        )
+
+    @property
+    def recovery_hint(self) -> str:
+        if not self.is_abandoned:
+            return ""
+        return f"; its owner thread has exited, call abort_digitize({self.channel}) to recover"
 
 
 # A quoted string (a doubled quote stays inside it), a separator, an arbitrary
@@ -76,19 +120,51 @@ class AcquisitionCoordinator:
     def begin(self, alias: str, channel: int) -> None:
         with self._lock:
             owner = self._owners.get(alias)
-            desired = AcquisitionOwner(channel, threading.get_ident())
-            if owner is not None and owner != desired:
+            if owner is not None and not (owner.channel == channel and owner.is_current_thread):
                 raise DriverResourceBusyError(
-                    f"digitizer on {alias!r} is owned by channel {owner.channel} in another acquisition"
+                    f"digitizer on {alias!r} is owned by channel {owner.channel} in another "
+                    f"acquisition{owner.recovery_hint}"
                 )
-            self._owners[alias] = desired
+            self._owners[alias] = AcquisitionOwner.current(channel)
+
+    def adopt_abandoned(self, alias: str, channel: int | None = None) -> int | None:
+        """Take over a lease whose owner thread has exited, in order to abort it.
+
+        Returns the adopted channel, or ``None`` when there is nothing to
+        adopt: no lease, a live (or unobservable) owner, or a lease on another
+        channel than ``channel``. The lease stays held, now by this thread, so
+        the buffer remains protected until the abort is verified.
+        """
+        with self._lock:
+            owner = self._owners.get(alias)
+            if owner is None or not owner.is_abandoned or channel not in {None, owner.channel}:
+                return None
+            self._owners[alias] = AcquisitionOwner.current(owner.channel)
+        _log.warning(
+            "digitizer lease on %r channel %s: owner thread %r has exited; adopted for abort",
+            alias,
+            owner.channel,
+            owner.thread.name,
+        )
+        return owner.channel
+
+    def claim_abort(self, alias: str, channel: int) -> None:
+        """Require that this thread may abort ``channel``, adopting an abandoned lease."""
+        with self._lock:
+            self.adopt_abandoned(alias, channel)
+            owner = self._owners.get(alias)
+            if owner is not None and not owner.is_current_thread:
+                raise DriverResourceBusyError(
+                    f"cannot abort channel {channel}: digitizer on {alias!r} is owned by "
+                    f"channel {owner.channel} in another thread{owner.recovery_hint}"
+                )
 
     def release(self, alias: str, channel: int) -> None:
         with self._lock:
             owner = self._owners.get(alias)
             if owner is None:
                 return
-            if owner != AcquisitionOwner(channel, threading.get_ident()):
+            if owner.channel != channel or not owner.is_current_thread:
                 raise DriverResourceConflictError(
                     "only the originating capture owner may release acquisition ownership"
                 )
@@ -106,9 +182,11 @@ class AcquisitionCoordinator:
 
     def require_idle(self, alias: str, operation: str) -> None:
         with self._lock:
-            if alias in self._owners:
+            owner = self._owners.get(alias)
+            if owner is not None:
                 raise DriverResourceBusyError(
-                    f"{operation} is blocked while a digitizer acquisition is reserved on {alias}"
+                    f"{operation} is blocked while a digitizer acquisition is reserved on "
+                    f"{alias}{owner.recovery_hint}"
                 )
 
     @staticmethod
@@ -214,7 +292,7 @@ class AcquisitionCoordinator:
         with self._lock:
             owner = self._owners.get(alias)
             if owner is not None:
-                is_owner = owner.thread_id == threading.get_ident()
+                is_owner = owner.is_current_thread
                 units = _program_message_units(command)
                 if units is None:
                     refused: str | None = command
@@ -236,7 +314,7 @@ class AcquisitionCoordinator:
                     if not is_owner:
                         raise DriverResourceBusyError(
                             f"digitizer acquisition owns {alias}; "
-                            f"conflicting SCPI command rejected: {refused!r}"
+                            f"conflicting SCPI command rejected: {refused!r}{owner.recovery_hint}"
                         )
                     raise DriverResourceConflictError(
                         f"SCPI command {refused!r} would risk invalidating "

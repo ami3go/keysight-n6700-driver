@@ -23,6 +23,7 @@ class ChannelReplyErrors(TestCase):
         load.channel = 1
         load._require_digitizing = Mock()
         load._validate_digitize_timeout = Mock()
+        load._driver = Mock()
         load._acquisition = Mock()
         load._digitize_timing = SimpleNamespace(pretrigger_fill_s=0)
         load._cleanup_failed_digitize = Mock()
