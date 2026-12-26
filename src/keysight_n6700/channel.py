@@ -138,7 +138,11 @@ class _DriverProtocol(Protocol):
 
     def _begin_digitize(self, channel: int) -> None: ...
 
+    def _claim_digitize_abort(self, channel: int) -> None: ...
+
     def _end_digitize(self, channel: int) -> None: ...
+
+    def _require_digitize_access(self, command: str) -> None: ...
 
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes: ...
 
@@ -367,9 +371,17 @@ class BaseChannel:
         self._assert_discovery_valid()
         return self._driver.query_scpi(command)
 
-    def _write(self, command: str) -> None:
+    def _write(self, command: str, *, checked: bool = True) -> None:
+        """Send a command. ``checked=False`` is only for the emergency transient aborts.
+
+        It skips the error queue, which those aborts must not wait for; the
+        caller checks the queue afterwards. The digitizer lease exempts them.
+        """
         self._assert_discovery_valid()
-        self._driver.write_checked(command)
+        if checked:
+            self._driver.write_checked(command)
+        else:
+            self._driver.write_scpi(command)
 
     def _query_float(self, command: str, *, allow_sentinel: bool = False) -> float:
         raw = self._query(command)
@@ -580,7 +592,11 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         return self.capabilities.min_current, self.capabilities.max_current
 
     def set_voltage_setpoint(
-        self, value: float, *, voltage_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        voltage_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         minimum, maximum = self._voltage_bounds()
         voltage = require_number("voltage", value, minimum=minimum, maximum=maximum)
@@ -588,6 +604,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"VOLT {voltage:.12g},{self._chan}")
             return
         range_value = format_numeric_param("voltage_range", voltage_range, minimum=0.0)
+        self._guard_range_change("VOLT", voltage_range, allow_output_glitch)
         self._write(
             f"VOLT:RANG {range_value},{self._chan};:VOLT {voltage:.12g},{self._chan}"
         )
@@ -596,7 +613,11 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         return self._query_float(f"VOLT? {self._chan}")
 
     def set_current_limit(
-        self, value: float, *, current_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        current_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         _minimum, maximum = self._current_bounds()
         current = require_number("current_limit", value, minimum=0.0, maximum=maximum)
@@ -604,6 +625,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"CURR {current:.12g},{self._chan}")
             return
         range_value = format_numeric_param("current_range", current_range, minimum=0.0)
+        self._guard_range_change("CURR", current_range, allow_output_glitch)
         self._write(
             f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
         )
@@ -927,7 +949,9 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
 
     def _get_slew_rate(self, quantity: TransientQuantity) -> float:
         self._require_slew_support(quantity)
-        value = float(self._query(f"{self._QUANTITY_SCPI[quantity]}:SLEW? {self._chan}"))
+        value = self._parse_float(
+            self._query(f"{self._QUANTITY_SCPI[quantity]}:SLEW? {self._chan}"), f"{quantity} slew"
+        )
         if not math.isfinite(value) or value <= 0:
             raise DriverMalformedResponseError(f"invalid {quantity} slew readback: {value!r}")
         return value
@@ -970,9 +994,12 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
     def _stop_transient_system(self) -> None:
         # "If INITiate:CONTinuous:TRANsient ON has been programmed, ABORt does
         # not turn off continuous triggers", so turn continuous initiation off
-        # first, whatever the cached flag says, then return to Idle.
-        self._write(f"INIT:CONT:TRAN OFF,{self._chan}")
-        self._write(f"ABOR:TRAN {self._chan}")
+        # first, whatever the cached flag says, then return to Idle. A rejected
+        # or stale-error first write must not keep the abort from being sent.
+        try:
+            self._write(f"INIT:CONT:TRAN OFF,{self._chan}")
+        finally:
+            self._write(f"ABOR:TRAN {self._chan}")
         self._transient_continuous = False
 
     def _prepare_transient_configuration(self) -> None:
@@ -2713,7 +2740,9 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         """Best effort after a fault; never replaces ``primary``."""
         failures: list[str] = []
         try:
-            self._emergency_abort_voltage_transient()
+            # output_off() below checks the queue, so a rejected abort is
+            # still recorded without delaying the output-off command.
+            self._emergency_abort_voltage_transient(checked=False)
         except BaseException as cleanup_error:
             failures.append(f"abort: {type(cleanup_error).__name__}: {cleanup_error}")
         try:
@@ -2731,20 +2760,22 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         if hasattr(primary, "add_note"):
             primary.add_note(f"supervised source transient {outcome}")
 
-    def _emergency_abort_voltage_transient(self) -> None:
+    def _emergency_abort_voltage_transient(self, *, checked: bool = True) -> None:
         """Send only ``INIT:CONT:TRAN OFF`` and ``ABOR:TRAN`` for shutdown.
 
         They are the only transient commands a digitizer lease held by
         another thread lets through, and this skips the lock so a long
         configure call cannot delay shutdown.
+        ``checked=False`` also skips the error-queue check, so the caller can
+        send output-off without waiting; the caller must check the queue after.
         """
         self._invalidate_transient_tokens()
         try:
             try:
                 # ABOR:TRAN alone re-initiates a continuous trigger system.
-                self._write(f"INIT:CONT:TRAN OFF,{self._chan}")
+                self._write(f"INIT:CONT:TRAN OFF,{self._chan}", checked=checked)
             finally:
-                self._write(f"ABOR:TRAN {self._chan}")
+                self._write(f"ABOR:TRAN {self._chan}", checked=checked)
         except BaseException:
             self._transient_state = "unknown"
             raise
@@ -2782,7 +2813,11 @@ class SMUChannel(PowerSupplyChannel):
         )
 
     def set_current_limit(
-        self, value: float, *, current_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        current_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         self._require_smu()
         current = require_number(
@@ -2790,6 +2825,7 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
+            self._guard_range_change("CURR", current_range, allow_output_glitch)
             self._write(
                 f"CURR:RANG {range_value},{self._chan};:CURR:LIM {current:.12g},{self._chan}"
             )
@@ -2801,7 +2837,11 @@ class SMUChannel(PowerSupplyChannel):
         return self._query_float(f"CURR:LIM? {self._chan}")
 
     def set_current_setpoint(
-        self, value: float, *, current_range: float | str | None = None
+        self,
+        value: float,
+        *,
+        current_range: float | str | None = None,
+        allow_output_glitch: bool = False,
     ) -> None:
         self._require_smu()
         current = require_number(
@@ -2812,6 +2852,7 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
+            self._guard_range_change("CURR", current_range, allow_output_glitch)
             self._write(
                 f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
             )
@@ -3346,9 +3387,12 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 raise DriverOperationUncertainError(f"{scpi} mode did not read back {want}")
 
     def _stop_profile_system(self, *, timeout_s: float = 2.0) -> None:
-        # ABORt does not stop continuous initiation, so turn that off first.
-        self._write(f"INIT:CONT:TRAN OFF,{self._chan}")
-        self._write(f"ABOR:TRAN {self._chan}")
+        # ABORt does not stop continuous initiation, so turn that off first. A
+        # rejected or stale-error first write must not suppress the abort.
+        try:
+            self._write(f"INIT:CONT:TRAN OFF,{self._chan}")
+        finally:
+            self._write(f"ABOR:TRAN {self._chan}")
         # ABOR:TRAN settles asynchronously (~0.2 s for an armed N6791A ARB);
         # MODE changes before idle are refused with +308.
         deadline = monotonic() + timeout_s
@@ -3982,20 +4026,22 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 raise
             self._profile_state = "aborted"
 
-    def _emergency_abort_load_transient(self) -> None:
+    def _emergency_abort_load_transient(self, *, checked: bool = True) -> None:
         """Send only ``INIT:CONT:TRAN OFF`` and ``ABOR:TRAN`` for shutdown.
 
         Both pass a digitizer lease held by another thread, and this skips the
         profile lock so a long configure call cannot delay shutdown.
+        ``checked=False`` also skips the error-queue check, so the caller can
+        send output-off without waiting; the caller must check the queue after.
         """
         if self._is_sim or not self.capabilities.supports_list_mode:
             return
         self._profile_generation += 1
         try:
             try:
-                self._write(f"INIT:CONT:TRAN OFF,{self._chan}")
+                self._write(f"INIT:CONT:TRAN OFF,{self._chan}", checked=checked)
             finally:
-                self._write(f"ABOR:TRAN {self._chan}")
+                self._write(f"ABOR:TRAN {self._chan}", checked=checked)
         except BaseException:
             self._profile_state = "unknown"
             raise
@@ -4019,6 +4065,15 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverUnsupportedOperationError(
                 f"{self.capabilities.model} does not support digitized measurement"
             )
+
+    def _refuse_other_threads(self, command: str) -> None:
+        """Raise if another thread owns a capture. Call before touching ``_acquisition``.
+
+        The tracker is shared: a refusal inside a ``try`` that marks the
+        capture UNKNOWN would make the owner lose a good one.
+        """
+        if getattr(self, "_discovery_valid", True):  # else the I/O reports the stale handle
+            self._driver._require_digitize_access(command)
 
     def configure_digitize(
         self,
@@ -4392,6 +4447,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self._acquisition.require(
             AcquisitionState.CONFIGURED, AcquisitionState.COMPLETE, AcquisitionState.FETCHED
         )
+        self._refuse_other_threads(f"TRIG:ACQ:SOUR {scpi_source},{self._chan}")
         try:
             self._write(f"TRIG:ACQ:SOUR {scpi_source},{self._chan}")
             if source in {"voltage", "current"}:
@@ -4458,6 +4514,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         if hasattr(primary, "add_note"):
             primary.add_note(f"digitizing cleanup: {outcome}")
 
+    def _digitize_status_mask(self) -> int:
+        return self._parse_integer(self._query(f"STAT:OPER:COND? {self._chan}"), "operation status")
+
     def wait_digitize_armed(
         self,
         timeout_s: float = 5.0,
@@ -4501,7 +4560,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
         def predicate() -> bool:
             check_abort()
-            mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+            mask = self._digitize_status_mask()
             return self._acquisition.observe(mask) is AcquisitionState.WAITING
 
         try:
@@ -4540,7 +4599,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 # The level/external trigger may already have fired; this
                 # API must not report that an event can still be generated.
                 check_abort()
-                mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+                mask = self._digitize_status_mask()
                 if self._acquisition.observe(mask) is not AcquisitionState.WAITING:
                     raise DriverOperationUncertainError(
                         f"channel {self.channel} is no longer waiting for trigger "
@@ -4554,6 +4613,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         """Force an immediate trigger after waiting status was observed."""
         self._require_digitizing()
         self._acquisition.require(AcquisitionState.WAITING)
+        self._refuse_other_threads(f"TRIG:ACQ {self._chan}")
         try:
             self._write(f"TRIG:ACQ {self._chan}")
         except Exception:
@@ -4589,7 +4649,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 raise DriverOperationUncertainError(
                     f"channel {self.channel} digitizing aborted by operator request"
                 )
-            mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+            mask = self._digitize_status_mask()
             return self._acquisition.observe(mask) is AcquisitionState.COMPLETE
 
         try:
@@ -4614,14 +4674,19 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         ``configure_digitize`` replaced are restored and read back, so later
         DC ``MEASure`` queries use their pre-capture aperture again. A fetched
         capture can still be re-fetched or re-armed until this is called.
+
+        Any thread may abort a capture whose owner thread has exited. While
+        the owner is alive, other threads get ``DriverResourceBusyError`` and
+        the capture is left untouched.
         """
         self._require_digitizing()
         self._validate_digitize_timeout(timeout_s)
+        self._driver._claim_digitize_abort(self.channel)
         try:
             self._write(f"ABOR:ACQ {self._chan}")
 
             def idle() -> bool:
-                mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+                mask = self._digitize_status_mask()
                 return not bool(mask & (8 | 32))
 
             with translated(operation="abort_digitize"):
@@ -4721,6 +4786,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         if timing is None:
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
         self._validate_transfer_format(transfer_format)
+        self._refuse_other_threads(f"FETC:ARR:VOLT? {self._chan}")
         results: list[ArrayMeasurement] = []
         try:
             if not self._query("FORM?").strip().upper().startswith("ASC"):
@@ -4782,6 +4848,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         if timing is None:
             raise DriverPreconditionError("cannot fetch digitizer without verified timing")
         self._validate_transfer_format(transfer_format)
+        self._refuse_other_threads(f"FETC:ARR:{scpi_function}? {self._chan}")
         try:
             values, data_format, payload_hash = self._transfer_digitize_array(
                 scpi_function, timing, transfer_format
