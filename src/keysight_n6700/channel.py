@@ -140,6 +140,8 @@ class _DriverProtocol(Protocol):
 
     def _end_digitize(self, channel: int) -> None: ...
 
+    def _require_digitize_access(self, command: str) -> None: ...
+
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes: ...
 
     def _channel_supports_digitizing(self, channel: int) -> bool: ...
@@ -370,8 +372,8 @@ class BaseChannel:
     def _write(self, command: str, *, checked: bool = True) -> None:
         """Send a command. ``checked=False`` is only for the emergency transient aborts.
 
-        It skips the error queue and the digitizer lease, both of which those
-        aborts must not wait for; the caller checks the queue afterwards.
+        It skips the error queue, which those aborts must not wait for; the
+        caller checks the queue afterwards. The digitizer lease exempts them.
         """
         self._assert_discovery_valid()
         if checked:
@@ -4042,6 +4044,15 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 f"{self.capabilities.model} does not support digitized measurement"
             )
 
+    def _refuse_other_threads(self, command: str) -> None:
+        """Raise if another thread owns a capture. Call before touching ``_acquisition``.
+
+        The tracker is shared: a refusal inside a ``try`` that marks the
+        capture UNKNOWN would make the owner lose a good one.
+        """
+        if getattr(self, "_discovery_valid", True):  # else the I/O reports the stale handle
+            self._driver._require_digitize_access(command)
+
     def configure_digitize(
         self,
         function: Literal["voltage", "current"],
@@ -4395,6 +4406,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self._acquisition.require(
             AcquisitionState.CONFIGURED, AcquisitionState.COMPLETE, AcquisitionState.FETCHED
         )
+        self._refuse_other_threads(f"TRIG:ACQ:SOUR {scpi_source},{self._chan}")
         try:
             self._write(f"TRIG:ACQ:SOUR {scpi_source},{self._chan}")
             if source in {"voltage", "current"}:
@@ -4560,6 +4572,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         """Force an immediate trigger after waiting status was observed."""
         self._require_digitizing()
         self._acquisition.require(AcquisitionState.WAITING)
+        self._refuse_other_threads(f"TRIG:ACQ {self._chan}")
         try:
             self._write(f"TRIG:ACQ {self._chan}")
         except Exception:
@@ -4623,6 +4636,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         """
         self._require_digitizing()
         self._validate_digitize_timeout(timeout_s)
+        self._refuse_other_threads(f"ABOR:ACQ {self._chan}")
         try:
             self._write(f"ABOR:ACQ {self._chan}")
 
@@ -4693,6 +4707,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         )
         payload_hash: str | None = None
         data_format: Literal["ascii", "real"] = "ascii"
+        self._refuse_other_threads(f"FETC:ARR:{scpi_function}? {self._chan}")
         try:
             if not self._query("FORM?").strip().upper().startswith("ASC"):
                 raise DriverOperationUncertainError("digitizer transfer format changed unexpectedly")

@@ -103,6 +103,57 @@ class AcquisitionCoordinator:
         )
         return cmd.startswith(allowed)
 
+    @staticmethod
+    def _is_status_readback(cmd: str) -> bool:
+        # Reads no measurement data and starts nothing. A transient supervisor
+        # in another thread needs these to see a trip, and an output-off needs
+        # OUTP? to be verified. One query per message: anything may follow a ";".
+        return bool(
+            re.fullmatch(
+                r"(?:STAT:OPER:COND|STAT:OPER:EVEN|STAT:QUES:COND|OUTP)\? ?\(@[0-9,: ]+\)", cmd
+            )
+        )
+
+    @staticmethod
+    def _overwrites_capture(cmd: str) -> bool:
+        # Every MEASure starts a new acquisition over the previous data, and
+        # *TST? forces an *RST. FETCh only reads the buffer.
+        return any(
+            re.match(r":?MEAS(?:URE)?:|\*TST\?", part.strip()) is not None
+            for part in cmd.split(";")
+        )
+
+    def require_typed_access(self, alias: str, command: str) -> None:
+        """Refuse a typed command that conflicts with a held capture.
+
+        The owner may send anything that cannot overwrite its own capture.
+        Other threads may only send the emergency commands and single-query
+        status readbacks. Call this while holding the alias operation lock, so
+        a reservation cannot start between the check and the I/O.
+        """
+        with self._lock:
+            owner = self._owners.get(alias)
+        if owner is None:
+            return
+        normalized = " ".join(command.strip().upper().split())
+        if owner.thread_id == threading.get_ident():
+            if self._overwrites_capture(normalized):
+                raise DriverResourceConflictError(
+                    f"{command!r} would overwrite the capture held on channel {owner.channel}; "
+                    "fetch or abort it first"
+                )
+            return
+        if (
+            self._is_output_off(normalized)
+            or self._is_emergency_abort(normalized)
+            or self._is_status_readback(normalized)
+        ):
+            return
+        raise DriverResourceBusyError(
+            f"digitizer acquisition on channel {owner.channel} owns {alias}; "
+            f"{command!r} from another thread rejected"
+        )
+
     @contextmanager
     def command(self, alias: str, command: str) -> Iterator[None]:
         """Atomic lease check versus reservation and subsequent command I/O."""
