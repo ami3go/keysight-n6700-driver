@@ -8,7 +8,7 @@
     "retry": { "automatic_retry": false },
     "logging": { "audit_log_path": null },
     "simulation": { "enabled": false },
-    "safety": { "auto_shutdown_on_disconnect": true, "strict_error_checking": false },
+    "safety": { "auto_shutdown_on_disconnect": true, "strict_error_checking": true },
     "device": {
       "supported_manufacturers": ["KEYSIGHT TECHNOLOGIES", "AGILENT TECHNOLOGIES", "HEWLETT-PACKARD"],
       "discover_modules_on_connect": true

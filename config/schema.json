@@ -85,7 +85,7 @@
               "default": true,
               "x-lpds-risk-level": "high"
             },
-            "strict_error_checking": { "type": "boolean", "default": false }
+            "strict_error_checking": { "type": "boolean", "default": true }
           }
         },
         "device": {

@@ -19,10 +19,10 @@ is by dependency and by how cheaply the bench can close each item.
 
 | Item | Why | Done when |
 |---|---|---|
-| Issue #21: ARB capability classification | Unknown mainframe may fail open; Option 054 on N6700C unresolved | Exact hardware-context matrix tests; rejected configs issue no SCPI writes; issue closed with evidence |
-| Remaining ARB-R04/R05 packages in [`task/N6700_ARB_REMAINING_QUALIFICATION_TASK.md`](../task/N6700_ARB_REMAINING_QUALIFICATION_TASK.md) | Supervised unbounded modes, full waveform/parameter conformance matrix | Checklist items ticked with merged PRs; verify current code first, some may already be resolved |
-| ARB-R06: non-energizing HIL runner and evidence schema | Prerequisite for any further physical qualification | Dry-run tests merged |
-| Issue #1: verify against real hardware | Stale since v0.1.0 | Close with links to the retained evidence in `results/` |
+| ~~Issue #21: ARB capability classification~~ | Closed: vendor-verified matrix, fail-closed ([`ARB_CAPABILITY_MATRIX.md`](ARB_CAPABILITY_MATRIX.md)). Option 054 source modules remain unverified on hardware (phase 3) | Done |
+| ~~ARB-R04/R05~~ | Done and audited against the code: source-side supervised runs ([`SUPERVISED_RUNS.md`](SUPERVISED_RUNS.md)), protocol matrix ([`ARB_PROTOCOL_COVERAGE.md`](ARB_PROTOCOL_COVERAGE.md)); hardware combinations listed as NOT_RUN. Still open: a supervisor for electronic-load `'infinite'` profiles | Load-side supervisor, if wanted |
+| ~~ARB-R06: non-energizing HIL runner and evidence schema~~ | Done ([`ARB_HIL_RUNNER.md`](ARB_HIL_RUNNER.md)); never run on hardware | Done |
+| ~~Issue #1: verify against real hardware~~ | Closed; remaining hardware items split into #34, #35, #36 | Done |
 | Reconcile docs | `known_risks.md` header still says v0.7.0 | Header and open/closed lists match v0.8.0 |
 
 ## Phase 2 — Widen coverage on the existing bench (N6775A + N6791A)
