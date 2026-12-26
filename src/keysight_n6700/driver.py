@@ -282,8 +282,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             self._digitize_leases.release(key, channel)
 
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
-        # Called by base._connect_session while holding the global registry
-        # lock AND old alias's operation lock, immediately before teardown.
+        # Called by base._connect_session while holding the alias's operation
+        # lock, immediately before teardown.
         self._reconcile_terminal_transport_lease(alias)
         self._digitize_leases.require_idle(alias, "session replacement")
 
@@ -2616,8 +2616,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def shutdown_all(self, alias: str | None = None) -> ShutdownResult:
         key = self._resolve_alias(alias)
-        entry = self._entry(key)
-        with entry.lock:
+        with self._alias_lock(key):
+            entry = self._entry(key)  # under the lock: a replace may have just finished
             installed = self._discovery.get(key, _AliasDiscovery()).channels
             abort_errors: dict[int, str] = {}
             for ch_num in sorted(installed):
