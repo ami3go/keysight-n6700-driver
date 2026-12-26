@@ -21,6 +21,47 @@ class AcquisitionOwner:
     thread_id: int
 
 
+# A quoted string (a doubled quote stays inside it), a separator, an arbitrary
+# block header, or an unmatched quote.
+_TOKENS = re.compile(r"""\"[^\"]*\"|'[^']*'|;|\#\d|["']""")
+
+
+def _program_message_units(message: str) -> list[str] | None:
+    """Split a SCPI program message into units with their full header path.
+
+    Headers are upper case without the leading colon, and white space is
+    collapsed; the result is for classification only, never for sending.
+    Returns ``None`` when the units cannot be determined reliably: unbalanced
+    quotes, arbitrary block data (its payload may contain ``;`` or quotes),
+    control or non-ASCII characters, or no unit at all.
+    """
+    text = message.rstrip("\r\n").replace("\t", " ")
+    if not (text.isascii() and text.isprintable()):
+        return None
+    raw_units: list[str] = []
+    start = 0
+    for token in _TOKENS.finditer(text):
+        if token[0] == ";":
+            raw_units.append(text[start : token.start()])
+            start = token.end()
+        elif len(token[0]) == 1 or token[0].startswith("#"):
+            return None
+    raw_units.append(text[start:])
+
+    units: list[str] = []
+    path = ""
+    for raw in raw_units:
+        unit = " ".join(raw.upper().split())
+        if not unit:
+            continue
+        if not unit.startswith("*"):  # common commands leave the path alone
+            unit = unit[1:] if unit.startswith(":") else path + unit
+            header = unit.partition(" ")[0]
+            path = header[: header.rfind(":") + 1]
+        units.append(unit)
+    return units or None
+
+
 class AcquisitionCoordinator:
     """Fail-closed SCPI command policy while a capture owns the mainframe."""
 
@@ -103,23 +144,53 @@ class AcquisitionCoordinator:
         )
         return cmd.startswith(allowed)
 
+    @classmethod
+    def _is_exempt(cls, unit: str) -> bool:
+        """Emergency OFF/abort units, which must never be blocked by a lease.
+
+        None of them takes a string argument, so a quoted one is not exempt.
+        """
+        return not re.search("[\"']", unit) and (
+            cls._is_output_off(unit) or cls._is_emergency_abort(unit)
+        )
+
     @contextmanager
     def command(self, alias: str, command: str) -> Iterator[None]:
-        """Atomic lease check versus reservation and subsequent command I/O."""
+        """Atomic lease check versus reservation and subsequent command I/O.
+
+        Every unit of a compound message must be permitted; one refused unit
+        rejects the whole message, so nothing of it is sent.
+        """
         with self._lock:
             owner = self._owners.get(alias)
             if owner is not None:
-                normalized = " ".join(command.strip().upper().split())
-                if self._is_output_off(normalized) or self._is_emergency_abort(normalized):
-                    pass  # Emergency output OFF must never be blocked.
-                elif owner.thread_id != threading.get_ident():
-                    if not normalized.startswith("STAT:OPER:COND?"):
+                is_owner = owner.thread_id == threading.get_ident()
+                units = _program_message_units(command)
+                if units is None:
+                    refused: str | None = command
+                else:
+                    refused = next(
+                        (
+                            unit
+                            for unit in units
+                            if not self._is_exempt(unit)
+                            and not (
+                                self._is_safe_owner_command(unit)
+                                if is_owner
+                                else unit.startswith("STAT:OPER:COND?")
+                            )
+                        ),
+                        None,
+                    )
+                if refused is not None:
+                    if not is_owner:
                         raise DriverResourceBusyError(
-                            f"digitizer acquisition owns {alias}; conflicting SCPI command rejected"
+                            f"digitizer acquisition owns {alias}; "
+                            f"conflicting SCPI command rejected: {refused!r}"
                         )
-                elif not self._is_safe_owner_command(normalized):
                     raise DriverResourceConflictError(
-                        f"SCPI command would risk invalidating channel {owner.channel} digitizer data"
+                        f"SCPI command {refused!r} would risk invalidating "
+                        f"channel {owner.channel} digitizer data"
                     )
         # The driver holds its alias operation lock across SCPI I/O. Do not
         # retain the coordinator lock while transport callbacks can block: a
