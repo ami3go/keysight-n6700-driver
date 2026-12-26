@@ -103,6 +103,41 @@ class AcquisitionCoordinator:
         )
         return cmd.startswith(allowed)
 
+    @staticmethod
+    def _is_status_readback(cmd: str) -> bool:
+        # Reads no measurement data and starts nothing. A transient supervisor
+        # in another thread needs these to see a trip, and an output-off needs
+        # OUTP? to be verified. One query per message: anything may follow a ";".
+        return bool(
+            re.fullmatch(
+                r"(?:STAT:OPER:COND|STAT:OPER:EVEN|STAT:QUES:COND|OUTP)\? ?\(@[0-9,: ]+\)", cmd
+            )
+        )
+
+    def require_typed_access(self, alias: str, command: str) -> None:
+        """Refuse a typed command from a thread that does not own the capture.
+
+        The owner keeps its typed access. Other threads may only send the
+        emergency commands and single-query status readbacks. Call this while
+        holding the alias operation lock, so a reservation cannot start
+        between the check and the I/O.
+        """
+        with self._lock:
+            owner = self._owners.get(alias)
+            if owner is None or owner.thread_id == threading.get_ident():
+                return
+        normalized = " ".join(command.strip().upper().split())
+        if (
+            self._is_output_off(normalized)
+            or self._is_emergency_abort(normalized)
+            or self._is_status_readback(normalized)
+        ):
+            return
+        raise DriverResourceBusyError(
+            f"digitizer acquisition on channel {owner.channel} owns {alias}; "
+            f"{command!r} from another thread rejected"
+        )
+
     @contextmanager
     def command(self, alias: str, command: str) -> Iterator[None]:
         """Atomic lease check versus reservation and subsequent command I/O."""

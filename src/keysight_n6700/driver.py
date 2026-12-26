@@ -132,7 +132,8 @@ class _AliasFacade:
     """Bind the channel API to one normalized session alias.
 
     Typed operations intentionally use the driver's private I/O path. The
-    public raw-SCPI confirmation guard applies only to explicit raw calls.
+    public raw-SCPI confirmation guard applies only to explicit raw calls; the
+    digitizer lease applies to both.
     """
 
     def __init__(self, driver: N6700, alias: str) -> None:
@@ -177,6 +178,9 @@ class _AliasFacade:
 
     def _end_digitize(self, channel: int) -> None:
         self._driver._end_digitize(channel, alias=self._alias)
+
+    def _require_digitize_access(self, command: str) -> None:
+        self._driver._require_digitize_access(command, alias=self._alias)
 
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes:
         return self._driver._query_binary_scpi(command, max_bytes=max_bytes, alias=self._alias)
@@ -280,6 +284,15 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         key = self._resolve_alias(alias)
         with self._entry(key).lock:
             self._digitize_leases.release(key, channel)
+
+    def _require_digitize_access(self, command: str, alias: str | None = None) -> None:
+        """Refuse ``command`` now, without I/O, if another thread owns a capture."""
+        key = self._resolve_alias(alias)
+        entry = self._entry(key)
+        with entry.lock:
+            if entry.session.transport.state in {TransportState.FAULTED, TransportState.CLOSED}:
+                return  # The I/O that follows reports the fault; a stale lease must not mask it.
+            self._digitize_leases.require_typed_access(key, command)
 
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
         # Called by base._connect_session while holding the global registry
@@ -663,12 +676,12 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def _write(self, command: str, *, alias: str | None, operation: str) -> None:
         key = self._resolve_alias(alias)
         timeout = self._io_timeout(key)
-        self._execute_operation(
-            operation,
-            lambda session: session.client.write(command, timeout_s=timeout),
-            alias=key,
-            required_states=_CONNECTED_STATES,
-        )
+
+        def action(session: ScpiSession) -> None:
+            self._digitize_leases.require_typed_access(key, command)
+            session.client.write(command, timeout_s=timeout)
+
+        self._execute_operation(operation, action, alias=key, required_states=_CONNECTED_STATES)
 
     def _query(
         self,
@@ -678,7 +691,13 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         operation: str,
         retry_attempts: int = 1,
         retry_delay_s: float = 0.0,
+        confirms_output_off: bool = False,
     ) -> str:
+        """Send a typed query. ``confirms_output_off`` skips the digitizer lease.
+
+        Only the ``*OPC?`` that follows an output-off may set it: any thread
+        may switch an output off during a capture and must be able to verify it.
+        """
         key = self._resolve_alias(alias)
         timeout = self._io_timeout(key)
         retry_policy = (
@@ -687,16 +706,19 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             else None
         )
         replay_policy = ReplayPolicy.SAFE if retry_policy is not None else ReplayPolicy.NEVER
-        return self._execute_operation(
-            operation,
-            lambda session: session.client.query(
+
+        def action(session: ScpiSession) -> str:
+            if not confirms_output_off:
+                self._digitize_leases.require_typed_access(key, command)
+            return session.client.query(
                 command,
                 timeout_s=timeout,
                 replay_policy=replay_policy,
                 retry_policy=retry_policy,
-            ),
-            alias=key,
-            required_states=_CONNECTED_STATES,
+            )
+
+        return self._execute_operation(
+            operation, action, alias=key, required_states=_CONNECTED_STATES
         )
 
     def _require_raw_allowed(self, operation: str) -> None:
@@ -2004,7 +2026,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self.write_checked(
             f"OUTP {format_bool(enabled)},{chanlist}", alias=key, operation=operation
         )
-        self._query("*OPC?", alias=key, operation=operation)
+        self._query("*OPC?", alias=key, operation=operation, confirms_output_off=not enabled)
         response = self._query(f"OUTP? {chanlist}", alias=key, operation=operation)
         try:
             states = [parse_bool(item) for item in parse_csv(response)]
