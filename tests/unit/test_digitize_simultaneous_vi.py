@@ -38,6 +38,25 @@ def test_both_enables_both_functions_and_fetches_shared_timing(driver) -> None:
     assert load.measurement_restore_status in {"restored", "not_needed"}
 
 
+def test_fetch_arrays_reads_both_buffers_without_reacquiring(driver, monkeypatch) -> None:
+    load = _load(driver)
+    _run(load)
+    sent: list[str] = []
+    query, write = load._query, load._write
+    monkeypatch.setattr(load, "_query", lambda cmd: (sent.append(cmd), query(cmd))[1])
+    monkeypatch.setattr(load, "_write", lambda cmd: (sent.append(cmd), write(cmd))[1])
+
+    load.fetch_digitized_arrays(transfer_format="ascii")
+
+    # Only format checks and the two buffer reads: an INIT, trigger or MEASure
+    # here would overwrite the buffer and break the shared acquisition.
+    assert [cmd for cmd in sent if cmd != "FORM?"] == [
+        "FETC:ARR:VOLT? (@3)",
+        "FETC:ARR:CURR? (@3)",
+    ]
+    load.abort_digitize()
+
+
 def test_single_fetch_refused_after_both(driver) -> None:
     load = _load(driver)
     _run(load)
