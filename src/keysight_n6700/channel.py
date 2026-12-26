@@ -927,7 +927,9 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
 
     def _get_slew_rate(self, quantity: TransientQuantity) -> float:
         self._require_slew_support(quantity)
-        value = float(self._query(f"{self._QUANTITY_SCPI[quantity]}:SLEW? {self._chan}"))
+        value = self._parse_float(
+            self._query(f"{self._QUANTITY_SCPI[quantity]}:SLEW? {self._chan}"), f"{quantity} slew"
+        )
         if not math.isfinite(value) or value <= 0:
             raise DriverMalformedResponseError(f"invalid {quantity} slew readback: {value!r}")
         return value
@@ -4439,6 +4441,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         if hasattr(primary, "add_note"):
             primary.add_note(f"digitizing cleanup: {outcome}")
 
+    def _digitize_status_mask(self) -> int:
+        return self._parse_integer(self._query(f"STAT:OPER:COND? {self._chan}"), "operation status")
+
     def wait_digitize_armed(
         self,
         timeout_s: float = 5.0,
@@ -4482,7 +4487,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
         def predicate() -> bool:
             check_abort()
-            mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+            mask = self._digitize_status_mask()
             return self._acquisition.observe(mask) is AcquisitionState.WAITING
 
         try:
@@ -4521,7 +4526,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 # The level/external trigger may already have fired; this
                 # API must not report that an event can still be generated.
                 check_abort()
-                mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+                mask = self._digitize_status_mask()
                 if self._acquisition.observe(mask) is not AcquisitionState.WAITING:
                     raise DriverOperationUncertainError(
                         f"channel {self.channel} is no longer waiting for trigger "
@@ -4570,7 +4575,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 raise DriverOperationUncertainError(
                     f"channel {self.channel} digitizing aborted by operator request"
                 )
-            mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+            mask = self._digitize_status_mask()
             return self._acquisition.observe(mask) is AcquisitionState.COMPLETE
 
         try:
@@ -4602,7 +4607,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             self._write(f"ABOR:ACQ {self._chan}")
 
             def idle() -> bool:
-                mask = int(self._query(f"STAT:OPER:COND? {self._chan}").strip())
+                mask = self._digitize_status_mask()
                 return not bool(mask & (8 | 32))
 
             with translated(operation="abort_digitize"):
