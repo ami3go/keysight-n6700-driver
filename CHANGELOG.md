@@ -7,6 +7,10 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+Robot keyword `Configure N6700 Power Supply Channel` no longer energizes the output before its settings are verified (#67). It reads the SCPI error queue after the setpoint, limit and protection writes, even with `strict_errors=False`, and only then enables the output through the verified path (`OUTP?` readback). A rejected setting leaves an OFF output OFF. If enabling fails, the keyword attempts output-off and notes the outcome on the error. OVP is written before the voltage, unless the voltage is being lowered. With `output=False` the output is switched off first, before the settings are written. All arguments are checked before anything is sent.
+
+If a setting of that keyword fails while the output is already ON, the output still stays ON by default, and the error now says so and lists from readback which settings are applied, not applied or unknown, including OVP and OCP. The new optional argument `off_on_error=True` switches the output off instead and adds the outcome to the error (#67).
+
 **Behavior change:** strict error checking is now really on by default (#62). The packaged configuration set `settings.safety.strict_error_checking` to `false`, overriding the constructor, so typed writes never read the SCPI error queue. A typed write now raises `DriverCommandRejectedError` when the queue holds an error, including one left by an earlier raw command, and costs at least one extra `SYST:ERR?` round trip. Saved configuration files that contain `false` still turn it off: change them to `true`, or call `set_strict_error_checking(True)`.
 
 The digitizer lease now applies to typed writes even with strict error checking off. An error already in the queue can no longer keep `ABOR:TRAN` from being sent, delay `OUTP OFF` during shutdown, or make a shutdown with outputs verified OFF fail. `connect()` with both `reset_on_connect` and `clear_errors_on_connect` clears old errors before the reset as well.
