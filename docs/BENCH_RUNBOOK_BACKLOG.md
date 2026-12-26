@@ -1,0 +1,76 @@
+# Bench runbook: closing issues #34, #35, #36
+
+Everything here needs a person at the bench. Nothing below runs unless you set
+the opt-in variables yourself. Retain all output under `results/bench_<date>/`
+and attach it to the matching issue. Do not record a verdict that the evidence
+does not support.
+
+## 0. Common setup
+
+Bench: N6700C (ch1 N6775A, ch2 N6791A), Ethernet.
+
+```bash
+export N6700_HIL_ENABLED=true
+export N6700_RESOURCE=<mainframe IP>
+export N6700_CONNECTION_TYPE=ethernet
+export RUN=results/bench_$(date +%Y%m%d); mkdir -p $RUN
+python scripts/run_hardware_self_check.py --resource "$N6700_RESOURCE" \
+    --connection-type ethernet | tee $RUN/self_check.txt
+```
+
+Precondition for every section: both outputs OFF, load inputs OFF, no DUT
+connected. Pass: self-check reports all checks passed.
+
+## 1. Issue #35: remote/local and `*RST`
+
+Prerequisite: section 0 passes; error queue empty (`SYST:ERR?` returns `0,"No error"`).
+
+1. `*RST` vector:
+   ```bash
+   N6700_HIL_PROTOCOL_TEST_ENABLED=true N6700_HIL_PROTOCOL_ALLOW_RESET=yes \
+     pytest tests/hardware/test_hardware_protocol_conformance.py -k reset-device -v \
+     | tee $RUN/reset_vector.txt
+   ```
+   Pass: vector passes; afterwards both channels OFF and error queue empty.
+2. Remote/local: with the front panel visible, exercise `get_remote_state`,
+   `set_remote_state`, `remote_lockout` over Ethernet (a short script is fine;
+   save it to `$RUN/`). Record, per call, what the instrument accepted, what
+   the front panel did, and any `-1xx` errors.
+   Pass: either lift the simulator-only gate in the conformance test for the
+   behaviour that works, or document the calls as unsupported on real hardware
+   (`docs/troubleshooting.md`).
+3. Attach `$RUN/` to #35 and open a PR with the gate/doc change.
+
+## 2. Issue #34: SMU (N678xA)
+
+Prerequisite: an N678xA installed; power-cycle the mainframe; section 0 passes
+and discovery lists the SMU.
+
+1. Read-only self-check plus full LPDS-019 run:
+   ```bash
+   N6700_HIL_PROTOCOL_TEST_ENABLED=true \
+     pytest tests/hardware/test_hardware_protocol_conformance.py -v | tee $RUN/smu_conformance.txt
+   ```
+   Pass: `set-smu-mode` and `get-smu-mode` no longer skip and pass.
+2. Guarded HIL test for SMU priority-mode switching (does not exist yet: write
+   it following the other `tests/hardware/` gates, outputs OFF at start and end).
+3. Add the SMU cell to `docs/ARB_CAPABILITY_MATRIX.md`; attach `$RUN/` to #34.
+
+## 3. Issue #36: LPDS-010 Domain J
+
+Prerequisite: #35 done; #34 done or its gap listed.
+
+1. Work the Domain J checklist items one by one; record evidence per item
+   (file in `$RUN/`, or "not attempted: reason").
+2. Re-run hardware acceptance (`docs/hardware_acceptance_tests.md` §1-§7).
+3. Soak and fault injection (`docs/ROADMAP.md` phase 2): hours-long buck run
+   plus injected transport faults (`docs/SIMULATOR_FAULT_INJECTION.md` for the
+   fault shapes). Pass: no stale lease, safe state after every fault.
+4. Decide `stable` (phase 4) and record it in both READMEs, or list the
+   remaining gaps. Until all of the above pass, keep the scoped label and
+   `untested`.
+
+## What I can do afterwards
+
+Hand me the `results/bench_<date>/` logs and I will write the gate/doc changes,
+the SMU HIL test, and the README/known_risks updates from them.
