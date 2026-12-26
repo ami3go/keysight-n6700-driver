@@ -171,6 +171,9 @@ class _AliasFacade:
     def check_errors(self) -> None:
         self._driver.check_errors(alias=self._alias)
 
+    def _discard_earlier_errors(self, operation: str) -> None:
+        self._driver._discard_earlier_errors(operation, alias=self._alias)
+
     def set_channel_enabled(self, channels: list[int], enabled: bool) -> None:
         self._driver.set_channel_enabled(channels, enabled, alias=self._alias)
 
@@ -1042,6 +1045,23 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 "instrument reported SCPI errors",
                 scpi_errors=[(error.code, error.message) for error in errors],
                 code="LPDS-DEV-006",
+            )
+
+    def _discard_earlier_errors(self, operation: str, alias: str | None = None) -> None:
+        """Empty and log the error queue so ``operation`` is not blamed for old errors.
+
+        Does nothing with strict checking off: no write reads the queue then,
+        and the errors stay available to ``drain_errors()``.
+        """
+        if not self._strict_error_checking:
+            return
+        errors = self.drain_errors(alias=alias)
+        if errors:
+            _log.warning(
+                "SCPI errors queued before %s on %r, not caused by it: %s",
+                operation,
+                self._resolve_alias(alias),
+                [(item.code, item.message) for item in errors],
             )
 
     def channel_count(self, alias: str | None = None) -> int:
