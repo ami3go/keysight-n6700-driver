@@ -179,13 +179,3 @@ def test_port_in_use_raises_bind_error_not_attribute_error() -> None:
             SimulatorTCPServer(SimulatorServerConfig(port=port, identity_port=0))
     finally:
         first.server_close()
-
-
-def test_port_in_use_raises_bind_error_not_attribute_error() -> None:
-    first = SimulatorTCPServer(SimulatorServerConfig(port=0))
-    try:
-        port = first.server_address[1]
-        with pytest.raises(OSError):
-            SimulatorTCPServer(SimulatorServerConfig(port=port))
-    finally:
-        first.server_close()
