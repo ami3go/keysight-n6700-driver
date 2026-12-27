@@ -121,6 +121,8 @@ class _DriverProtocol(Protocol):
 
     def operation_lock(self) -> AbstractContextManager[None]: ...
 
+    def alias_lock(self) -> AbstractContextManager[bool]: ...
+
     def write_checked(self, command: str) -> None: ...
 
     def _measure_power(self, channel: int) -> PowerMeasurement: ...
@@ -376,6 +378,18 @@ class BaseChannel:
     @property
     def _chan(self) -> str:
         return format_channel_list(self.channel)
+
+    @contextmanager
+    def _channel_transaction(self, channel_lock: threading.RLock) -> Iterator[None]:
+        """Hold ``channel_lock`` for a block that performs I/O.
+
+        Lock order is alias lock, then channel lock. Teardown, rediscovery and
+        terminal faults take the channel locks while holding the alias lock, so
+        a block that takes the alias lock second, as any I/O does, can deadlock
+        against them. Take ``channel_lock`` alone only for blocks without I/O.
+        """
+        with self._driver.alias_lock(), channel_lock:
+            yield
 
     def _invalidate_discovery(self) -> None:
         """Revoke stale channel handles on rediscovery/disconnect."""
@@ -1090,7 +1104,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         verify: Callable[[], _ConfigT],
     ) -> _ConfigT:
         """Output-OFF guarded program/verify transaction with cleanup on failure."""
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             with self._driver.operation_lock():
                 self._require_output_off_for_configuration()
                 try:
@@ -2093,7 +2107,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         """Save this channel's ARB sequence to an instrument ``.seq`` file."""
         self._require_arb_support("voltage")
         path = self._sequence_filename(filename)
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             shape = self._parse_shape_keyword(self._query(f"ARB:FUNC:SHAP? {self._chan}"))
             if shape != "SEQ":
                 raise DriverPreconditionError(
@@ -2297,7 +2311,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
     ) -> None:
         if source not in {"bus", "external"}:
             raise DriverArgumentValueError("source must be 'bus' or 'external'")
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             if self._transient_state in {"armed", "ready", "triggered"}:
                 raise DriverPreconditionError(
                     "transient trigger source cannot change while a profile is armed"
@@ -2349,7 +2363,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         re-arms after every run, so one token can be triggered repeatedly
         until :meth:`abort_voltage_transient`.
         """
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             config = self._transient_config
             if config is None or self._transient_state not in {
                 "configured", "complete", "aborted"
@@ -2507,7 +2521,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         return self.get_voltage_transient_status()
 
     def trigger_voltage_transient(self, token: VoltageTransientToken) -> None:
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             self._require_transient_token(token)
             if self._transient_state != "ready":
                 raise DriverPreconditionError(
@@ -2603,7 +2617,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             timeout_s=timeout_s,
             poll_interval_s=poll_interval_s,
         )
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             self._require_not_superseded(token)
             try:
                 self._driver.check_errors()
@@ -2615,7 +2629,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         return self.get_voltage_transient_status()
 
     def abort_voltage_transient(self) -> None:
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             self._invalidate_transient_tokens()
             try:
                 self._stop_transient_system()
@@ -2734,7 +2748,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
     ) -> SupervisedTransientResult:
         # Held across the generation check and the abort so a concurrent
         # re-arm cannot slip in between and be cancelled by this stop.
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             if token.generation != self._transient_generation:
                 return SupervisedTransientResult(
                     self.channel, "superseded", elapsed_s, False, False, None
@@ -2803,8 +2817,8 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         """Send only ``INIT:CONT:TRAN OFF`` and ``ABOR:TRAN`` for shutdown.
 
         They are the only transient commands a digitizer lease held by
-        another thread lets through, and this skips the lock so a long
-        configure call cannot delay shutdown.
+        another thread lets through. The caller holds the alias lock; this
+        skips the channel lock, so whoever holds that cannot delay shutdown.
         ``checked=False`` also skips the error-queue check, so the caller can
         send output-off without waiting; the caller must check the queue after.
         """
@@ -2844,7 +2858,7 @@ class SMUChannel(PowerSupplyChannel):
                 f"{self.capabilities.model} does not support selectable voltage/current priority"
             )
         scpi_mode = "VOLT" if mode == "voltage" else "CURR"
-        with self._transient_lock:
+        with self._channel_transaction(self._transient_lock):
             config = self._transient_config
             # A source profile is only accepted in its own priority mode, so
             # selecting that mode again is not a switch.
@@ -2948,17 +2962,25 @@ class SMUChannel(PowerSupplyChannel):
         output: bool = False,
         verify: bool = True,
     ) -> None:
-        self.set_smu_mode("voltage")
-        self.set_voltage_setpoint(voltage)
-        self.set_current_limit(current_limit)
-        if voltage_limit is not None:
-            self.set_ovp(voltage_limit)
-        if verify:
-            self._driver.check_errors()
-        if output:
-            self.output_on()
-            if verify:
-                self._driver.check_errors()
+        """Select voltage priority and program it; ``voltage_limit`` is the OVP level.
+
+        With ``output=True`` the output is enabled last, only after the SCPI
+        error queue has been read back empty, and its state is verified.
+        ``verify=False`` skips the error-queue check only when ``output`` is
+        false: a call that energizes the output always checks.
+
+        A failed setting raises and never switches the output on. An output
+        that was already ON is not switched off, and the error says so.
+        """
+
+        def program() -> None:
+            self.set_smu_mode("voltage")
+            self.set_voltage_setpoint(voltage)
+            self.set_current_limit(current_limit)
+            if voltage_limit is not None:
+                self.set_ovp(voltage_limit)
+
+        self._configure_priority(program, output=output, verify=verify)
 
     def configure_current_priority(
         self,
@@ -2968,15 +2990,70 @@ class SMUChannel(PowerSupplyChannel):
         output: bool = False,
         verify: bool = True,
     ) -> None:
-        self.set_smu_mode("current")
-        self.set_current_setpoint(current)
-        self.set_voltage_limit(voltage_limit)
-        if verify:
-            self._driver.check_errors()
-        if output:
-            self.output_on()
-            if verify:
+        """Select current priority and program it.
+
+        ``output`` and ``verify`` work as in :meth:`configure_voltage_priority`.
+        """
+
+        def program() -> None:
+            self.set_smu_mode("current")
+            self.set_current_setpoint(current)
+            self.set_voltage_limit(voltage_limit)
+
+        self._configure_priority(program, output=output, verify=verify)
+
+    def _configure_priority(
+        self, program: Callable[[], None], *, output: bool, verify: bool
+    ) -> None:
+        try:
+            program()
+            if verify or output:
                 self._driver.check_errors()
+            # Read after programming: a priority-mode change switches the output off.
+            was_on = output and self.get_output()
+        except BaseException as primary:
+            self._note_live_output(primary)
+            raise
+        if not output:
+            return
+        try:
+            self._driver.set_channel_enabled([self.channel], True)
+            self._driver.check_errors()
+        except BaseException as primary:
+            if was_on:
+                self._note_live_output(primary)
+            else:
+                self._switch_off_after_failed_enable(primary)
+            raise
+
+    def _note_live_output(self, primary: BaseException) -> None:
+        """Say on ``primary`` that the output is, or may be, ON; never switches it off."""
+        try:
+            if not self.get_output():
+                return
+            outcome = f"channel {self.channel} output is STILL ON"
+        except Exception:
+            outcome = f"channel {self.channel} output state is UNKNOWN and may still be ON"
+        self._attach_output_outcome(primary, outcome)
+
+    def _switch_off_after_failed_enable(self, primary: BaseException) -> None:
+        """Return an output this call tried to enable to OFF, without replacing ``primary``."""
+        try:
+            self._driver.set_channel_enabled([self.channel], False)
+            outcome = f"channel {self.channel} output verified OFF after the failed enable"
+        except Exception as cleanup_error:
+            outcome = (
+                f"channel {self.channel} output may still be ON: switching it off after the "
+                f"failed enable also failed: {type(cleanup_error).__name__}: {cleanup_error}"
+            )
+        self._attach_output_outcome(primary, outcome)
+
+    @staticmethod
+    def _attach_output_outcome(primary: BaseException, outcome: str) -> None:
+        if isinstance(primary, DriverError):
+            primary.message = f"{primary.message}; {outcome}"
+        if hasattr(primary, "add_note"):
+            primary.add_note(outcome)
 
     def set_smu_output_off_mode(self, mode: Literal["high_z", "low_z"]) -> None:
         self._require_smu()
@@ -3128,7 +3205,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             self._write(f"SIM:LOAD:MODE {mode.upper()},{self._chan}")
             return
         command = f"FUNC {self._MODE_TO_SCPI[mode]},{self._chan}"
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             config = self._profile_config
             # A profile is only accepted in its own priority mode, so
             # selecting that mode again is not a switch.
@@ -3517,7 +3594,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         verify: Callable[[float | None], LoadProfileConfiguration],
     ) -> LoadProfileConfiguration:
         """Input-OFF guarded program/verify transaction with cleanup on failure."""
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             with self._driver.operation_lock():
                 # Checked before any write: a refused call must not abort a
                 # profile that is already running on an energized input.
@@ -3839,7 +3916,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         """
         if source not in {"bus", "external"}:
             raise DriverArgumentValueError("source must be 'bus' or 'external'")
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             if self._profile_config is None:
                 raise DriverPreconditionError("configure a load LIST/ARB profile first")
             if self._profile_state in {"armed", "ready", "triggered"}:
@@ -3876,7 +3953,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def arm_load_transient(self) -> LoadTransientToken:
         """Arm the configured profile with ``INIT:TRAN``; the input must already be ON."""
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             config = self._profile_config
             if config is None or self._profile_state not in {"configured", "complete", "aborted"}:
                 raise DriverPreconditionError("a verified load LIST/ARB must be configured first")
@@ -4022,7 +4099,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def trigger_load_transient(self, token: LoadTransientToken) -> None:
         """Send the channel-scoped software trigger ``TRIG:TRAN``, never ``*TRG``."""
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             self._require_profile_token(token)
             if self._profile_state != "ready":
                 raise DriverPreconditionError("wait_load_transient_ready() must succeed before triggering")
@@ -4071,7 +4148,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             timeout_s=timeout_s,
             poll_interval_s=poll_interval_s,
         )
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             self._require_profile_not_superseded(token)
             try:
                 self._driver.check_errors()
@@ -4095,7 +4172,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def abort_load_transient(self) -> None:
         """Return the transient system to idle; the profile stays configured for re-arming."""
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             self._profile_generation += 1
             try:
                 self._stop_profile_system()
@@ -4108,8 +4185,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
     def _emergency_abort_load_transient(self, *, checked: bool = True) -> None:
         """Send only ``INIT:CONT:TRAN OFF`` and ``ABOR:TRAN`` for shutdown.
 
-        Both pass a digitizer lease held by another thread, and this skips the
-        profile lock so a long configure call cannot delay shutdown.
+        Both pass a digitizer lease held by another thread. The caller holds
+        the alias lock; this skips the profile lock, so whoever holds that
+        cannot delay shutdown.
         ``checked=False`` also skips the error-queue check, so the caller can
         send output-off without waiting; the caller must check the queue after.
         """
@@ -4128,7 +4206,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def clear_load_profile(self) -> None:
         """Abort and return every load quantity to FIX (no LIST/ARB left selected)."""
-        with self._profile_lock:
+        with self._channel_transaction(self._profile_lock):
             self.abort_load_transient()
             for scpi in self._PROFILE_SCPI:
                 self._write(f"{scpi}:MODE FIX,{self._chan}")

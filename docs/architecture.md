@@ -45,13 +45,20 @@ scpi_driver_core          Transport (VISA/TCP/simulated) + ScpiClient + ScpiSess
 
 ## Lock order
 
-There is one global order: alias lock, then either `_registry_lock` or the core
-client lock.
+There is one global order: alias lock, then a channel lock, then the core client
+lock. `_registry_lock` is a leaf that may be taken at any point.
 
 - **Alias lock**: one reentrant lock per alias name, shared by every session that
   name ever refers to. It serializes connect, replace, disconnect and all SCPI
   operations on that alias, and may be held across instrument I/O. Never hold the
-  locks of two aliases at once.
+  locks of two aliases at once: `connect()` refuses it (`LPDS-STA-009`).
+  Disconnect and shutdown do not check, because refusing would leave outputs on.
+- **Channel locks** (`_transient_lock` on source/SMU channels, `_profile_lock` on
+  loads): guard a channel's LIST/ARB/STEP state. A block that performs I/O must
+  use `_channel_transaction()`, which takes the alias lock first. Taking the
+  channel lock alone is only allowed for a block that performs no I/O. Teardown,
+  rediscovery and terminal faults take the channel locks while they hold the alias
+  lock, so the opposite order deadlocks.
 - **`_registry_lock`**: a leaf lock guarding the alias maps. Never take an alias
   lock or perform instrument I/O while holding it, so one slow or unreachable
   instrument cannot block another alias.
@@ -62,6 +69,20 @@ Only then is the old session shut down and closed, and the new one opened.
 
 A session is published under its alias only after it has opened and its identity
 was accepted.
+
+`connect()` holds the alias lock from before the open until reset, error clearing
+and discovery are done, and through the cleanup if one of them fails. No other
+thread can replace the session in between, so the reset and the cleanup only ever
+reach the session that `connect()` opened.
+
+`shutdown_all()` and the shutdown on disconnect never take a channel lock before
+the outputs are off. A typed call may hold the alias lock for many commands, so
+`shutdown_all()` and a typed output-off do not wait for it with outputs ON: if the
+alias is busy they first send `OUTP OFF` under the core client lock only, between two
+commands of the other call. They then take the alias lock and do the normal, verified
+output-off. The early one is best effort and never replaces it. A `disconnect()` waits
+for the call in progress first, because it may be refused or configured to leave the
+outputs alone.
 
 ## Beyond the transport/session layer
 

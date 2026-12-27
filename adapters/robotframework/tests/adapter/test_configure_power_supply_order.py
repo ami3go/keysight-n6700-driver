@@ -9,6 +9,8 @@ from keysight_n6700_robotframework_adapter import KeysightN6700Library
 
 from keysight_n6700.exceptions import (
     DriverCommandRejectedError,
+    DriverError,
+    DriverMalformedResponseError,
     DriverOperationUncertainError,
 )
 from keysight_n6700.simulator import SimN6700Instrument
@@ -88,7 +90,8 @@ def test_enable_is_last_and_state_is_read_back(
         "OUTP ON,(@1)",
     ]
     on = seen.index("OUTP ON,(@1)")
-    assert seen[on - 1] == "SYST:ERR?"
+    # Nothing is written between the queue check and the enable.
+    assert seen[on - 2 : on] == ["SYST:ERR?", "OUTP? (@1)"]
     assert "OUTP? (@1)" in seen[on:]
     assert result["output_enabled"] is True
     assert library.get_n6700_output_state(1) is True
@@ -122,10 +125,9 @@ def test_failed_enable_is_followed_by_output_off(
 def test_failed_output_off_does_not_hide_the_enable_error(
     library: KeysightN6700Library, intercept: Intercept, caplog: pytest.LogCaptureFixture
 ) -> None:
-    library.turn_on_n6700_output(1)
-    # The output stays on, but reads back off once: enabling looks uncertain, and
-    # so does the cleanup because OUTP OFF is ignored.
-    replies = iter(["0", "1"])
+    # The output was off. It goes on but reads back off once: enabling looks
+    # uncertain, and so does the cleanup because OUTP OFF is ignored.
+    replies = iter(["0", "0", "1"])
     original = library._driver._query
 
     def query(command: str, **kwargs: object) -> str:
@@ -296,3 +298,138 @@ def test_bad_off_on_error_is_refused_before_any_write(
     with pytest.raises(ValueError):
         library.configure_n6700_power_supply_channel(1, "12V", "1A", off_on_error="maybe")
     assert _writes(seen) == []
+
+
+# -- enabling fails: the policy of the SMU priority methods (#106) -------------
+
+
+@pytest.fixture
+def failing_enable(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
+    """After ``OUTP ON``, answer ``OUTP?`` with ``replies`` first, then truthfully."""
+
+    def install(*replies: str) -> list[str]:
+        original = SimN6700Instrument._execute_one
+        seen: list[str] = []
+        pending: list[str] = []
+
+        def execute(self: SimN6700Instrument, command: str) -> str | None:
+            seen.append(command)
+            if command.startswith("OUTP ON"):
+                pending[:] = replies
+            elif command.startswith("OUTP?") and pending:
+                return pending.pop(0)
+            return original(self, command)
+
+        monkeypatch.setattr(SimN6700Instrument, "_execute_one", execute)
+        return seen
+
+    return install
+
+
+@pytest.mark.parametrize("options", [{}, {"off_on_error": False}])
+def test_failed_enable_leaves_a_live_output_on_and_says_so(
+    library: KeysightN6700Library,
+    failing_enable: Callable[..., list[str]],
+    options: dict[str, object],
+) -> None:
+    _live(library)
+    seen = failing_enable("0")
+    with pytest.raises(DriverOperationUncertainError, match="1: False") as caught:
+        library.configure_n6700_power_supply_channel(1, "6V", "1A", output=True, **options)
+    assert "channel 1 output is STILL ON" in str(caught.value)
+    assert "OUTP ON,(@1)" in seen
+    assert not [command for command in seen if command.startswith("OUTP OFF")]
+    assert library.get_n6700_output_state(1) is True
+
+
+def test_rejected_enable_leaves_a_live_output_on(
+    library: KeysightN6700Library, intercept: Intercept
+) -> None:
+    if not library.strict_errors:
+        pytest.skip("OUTP? reads ON and nothing checks the queue, so the enable succeeds")
+    _live(library)
+    seen = intercept(lambda command: command.startswith("OUTP ON"), -221)
+    with pytest.raises(DriverCommandRejectedError, match="channel 1 output is STILL ON"):
+        library.configure_n6700_power_supply_channel(1, "6V", "1A", output=True)
+    assert not [command for command in seen if command.startswith("OUTP OFF")]
+    assert library.get_n6700_output_state(1) is True
+
+
+def test_failed_enable_of_a_live_output_reports_an_unreadable_state(
+    library: KeysightN6700Library, failing_enable: Callable[..., list[str]]
+) -> None:
+    _live(library)
+    seen = failing_enable("garbage", "garbage")
+    with pytest.raises(
+        DriverMalformedResponseError,
+        match="channel 1 output state is UNKNOWN and may still be ON",
+    ):
+        library.configure_n6700_power_supply_channel(1, "6V", "1A", output=True)
+    assert not [command for command in seen if command.startswith("OUTP OFF")]
+
+
+def test_failed_enable_of_an_off_output_switches_it_off(
+    library: KeysightN6700Library, failing_enable: Callable[..., list[str]]
+) -> None:
+    """``OUTP ON`` did take effect here, so only the cleanup makes the output safe."""
+    seen = failing_enable("0")
+    with pytest.raises(DriverOperationUncertainError) as caught:
+        library.configure_n6700_power_supply_channel(1, "6V", "1A", output=True)
+    text = str(caught.value)
+    assert "channel 1 output verified OFF after the failed enable" in text
+    assert "STILL ON" not in text
+    assert _writes(seen)[-1] == "OUTP OFF,(@1)"
+    assert library.get_n6700_output_state(1) is False
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["was_off", "was_on"])
+def test_off_on_error_switches_off_after_a_failed_enable(
+    library: KeysightN6700Library, failing_enable: Callable[..., list[str]], live: bool
+) -> None:
+    if live:
+        _live(library)
+    seen = failing_enable("0")
+    with pytest.raises(DriverOperationUncertainError) as caught:
+        library.configure_n6700_power_supply_channel(
+            1, "6V", "1A", output=True, off_on_error=True
+        )
+    text = str(caught.value)
+    assert "channel 1 output verified OFF after the failed enable" in text
+    assert "STILL ON" not in text
+    assert _writes(seen)[-1] == "OUTP OFF,(@1)"
+    assert library.get_n6700_output_state(1) is False
+
+
+def test_unreadable_state_before_the_enable_does_not_energize(
+    library: KeysightN6700Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether a failed enable may switch off depends on this state, so stop first."""
+    original = SimN6700Instrument._execute_one
+    seen: list[str] = []
+
+    def execute(self: SimN6700Instrument, command: str) -> str | None:
+        seen.append(command)
+        return "garbage" if command.startswith("OUTP?") else original(self, command)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SimN6700Instrument, "_execute_one", execute)
+        with pytest.raises(DriverError, match="output state is UNKNOWN and may still be ON"):
+            library.configure_n6700_power_supply_channel(1, "6V", "1A", output=True)
+    assert not [command for command in _writes(seen) if command.startswith("OUTP")]
+    assert library.get_n6700_output_state(1) is False
+
+
+@pytest.mark.parametrize("mode", ["voltage", "current"])
+def test_smu_keywords_never_energize_after_a_rejected_setting(
+    library: KeysightN6700Library, intercept: Intercept, mode: str
+) -> None:
+    """Issue #100: ``strict_errors=False`` used to skip the check before ``OUTP ON``."""
+    header = "VOLT:PROT:REM" if mode == "voltage" else "VOLT:LIM"
+    seen = intercept(lambda command: command.split()[0] == header, -222)
+    with pytest.raises(DriverCommandRejectedError):
+        if mode == "voltage":
+            library.configure_n6700_smu_voltage_priority(2, "3.3V", "0.2A", "5V", output=True)
+        else:
+            library.configure_n6700_smu_current_priority(2, "0.1A", "5V", output=True)
+    assert not [command for command in seen if command.startswith("OUTP ON")]
+    assert library.get_n6700_output_state(2) is False

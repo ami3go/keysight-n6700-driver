@@ -120,7 +120,12 @@ def _as_seconds(value: Any, *, name: str = "timeout") -> float:
 
 @not_keyword
 def _as_channel(value: Any) -> int:
-    channel = int(value)
+    try:
+        channel = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"channel must be an integer, got {value!r}") from exc
+    if isinstance(value, bool) or (not isinstance(value, str) and value != channel):
+        raise ValueError(f"channel must be an integer, got {value!r}")
     if channel < 1 or channel > 4:
         raise ValueError(f"channel must be between 1 and 4, got {channel}")
     return channel
@@ -130,8 +135,6 @@ def _as_channel(value: Any) -> int:
 def _as_channels(value: Any) -> list[int]:
     if isinstance(value, str):
         text = value.strip()
-        if not text:
-            raise ValueError("channels cannot be empty")
         if text.lower() == "all":
             return [1, 2, 3, 4]
         raw = [part for part in re.split(r"[,;\s]+", text) if part]
@@ -139,6 +142,8 @@ def _as_channels(value: Any) -> list[int]:
         raw = list(value)
     else:
         raw = [value]
+    if not raw:
+        raise ValueError("channels cannot be empty")
     channels = [_as_channel(item) for item in raw]
     if len(set(channels)) != len(channels):
         raise ValueError(f"channels contain duplicates: {channels}")
@@ -224,6 +229,16 @@ def _attach_outcome(error: BaseException, outcome: str) -> None:
         error.message = f"{error.message}; {outcome}"
     if hasattr(error, "add_note"):  # Python 3.11+
         error.add_note(outcome)
+
+
+def _live_output_outcome(channel: PowerSupplyChannel) -> str | None:
+    """Say that the output is, or may be, ON; ``None`` if it reads OFF. Never switches it."""
+    try:
+        if not channel.get_output():
+            return None
+    except Exception:
+        return f"channel {channel.channel} output state is UNKNOWN and may still be ON"
+    return f"channel {channel.channel} output is STILL ON"
 
 
 class _RequestedSetting(NamedTuple):
@@ -317,13 +332,25 @@ class KeysightN6700Library:
             self._driver.check_errors(alias=alias)
 
     @not_keyword
-    def _enable_output_or_switch_off(self, channel: int, alias: str | None) -> None:
-        """Enable through the verified path; on any failure attempt output-off and re-raise."""
+    def _enable_output(
+        self, channel: PowerSupplyChannel, alias: str | None, *, leave_on: bool
+    ) -> None:
+        """Enable through the verified path; on failure say what state the output is in.
+
+        ``leave_on`` never switches the output off; otherwise a failure attempts output-off.
+        """
+        number = channel.channel
         try:
-            self._driver.enable_output(channel, alias=alias)
+            self._driver.enable_output(number, alias=alias)
             self._post_write(alias)
         except BaseException as primary:
-            _attach_outcome(primary, self._switch_off_after(channel, alias, "the failed enable"))
+            outcome: str | None
+            if leave_on:
+                outcome = _live_output_outcome(channel)
+            else:
+                outcome = self._switch_off_after(number, alias, "the failed enable")
+            if outcome is not None:
+                _attach_outcome(primary, outcome)
             raise
 
     @not_keyword
@@ -348,21 +375,12 @@ class KeysightN6700Library:
         off_on_error: bool,
     ) -> None:
         """Say on ``primary`` what state a live output was left in; switch it off if asked."""
-        number = channel.channel
-        output_on: bool | None
-        try:
-            output_on = channel.get_output()
-        except Exception:
-            output_on = None
-        if output_on is False:
+        outcome = _live_output_outcome(channel)
+        if outcome is None:
             return
         if off_on_error:
             # Before the settings readback, which must not delay output-off.
-            outcome = self._switch_off_after(number, alias, "the failed setting")
-        elif output_on:
-            outcome = f"channel {number} output is STILL ON"
-        else:
-            outcome = f"channel {number} output state is UNKNOWN and may still be ON"
+            outcome = self._switch_off_after(channel.channel, alias, "the failed setting")
         _attach_outcome(primary, f"{outcome}; {_describe_settings(requested)}")
 
     # -- connection -----------------------------------------------------------
@@ -1178,18 +1196,22 @@ class KeysightN6700Library:
 
         The output is enabled last, after the SCPI error queue has been read
         back empty (whatever ``strict_errors`` says), and its state is
-        verified. If enabling fails, the keyword attempts to switch the output
-        off. With ``output=False`` the output is switched off first.
+        verified. If enabling an output that was OFF fails, the keyword
+        attempts to switch it off again and adds the outcome to the error.
+        With ``output=False`` the output is switched off first.
 
-        If a setting fails while the output is already ON, the output stays ON
-        by default, so a running DUT is not cut off. The error then says that
-        the output is still ON and lists, from readback, which settings are
-        applied, not applied or unknown, including OVP and OCP. With
-        ``off_on_error=True`` the keyword switches the output off instead and
-        adds the outcome to the error. This covers any failure while the
-        settings are being written, including a value the driver itself refuses
-        as out of range. It has no effect on an output that is already OFF, or
-        when an argument cannot be parsed: nothing has been sent then.
+        If a setting, or enabling the output again, fails while the output is
+        already ON, the output stays ON by default, so a running DUT is not cut
+        off, and the error says that it is still ON (or that its state is
+        unknown). For a failed setting the error also lists, from readback,
+        which settings are applied, not applied or unknown, including OVP and
+        OCP. If the output state cannot be read before enabling, the keyword
+        fails without enabling. With ``off_on_error=True`` the keyword switches
+        the output off instead and adds the outcome to the error. This covers a failed enable and any
+        failure while the settings are being written, including a value the
+        driver itself refuses as out of range. It has no effect on an output
+        that is already OFF, or when an argument cannot be parsed: nothing has
+        been sent then.
         """
         ch_num = _as_channel(channel)
         voltage_v = _as_float(voltage, name="voltage")
@@ -1208,6 +1230,7 @@ class KeysightN6700Library:
             requested.append(_RequestedSetting("OVP", ovp_v, "V", ch.get_ovp))
         if ocp_enabled is not None:
             requested.append(_RequestedSetting("OCP", ocp_enabled, "", ch.get_ocp))
+        leave_on = False
         try:
             if not output_enabled:
                 self._driver.disable_output(ch_num, alias=alias)
@@ -1224,13 +1247,16 @@ class KeysightN6700Library:
                 ch.set_ocp(ocp_enabled)
             if output_enabled:
                 self._driver.check_errors(alias=alias)
+                # A failed enable must not switch off an output that was already ON.
+                # Read after the check, so a failed read cannot hide a rejected setting.
+                leave_on = not switch_off and ch.get_output()
             else:
                 self._post_write(alias)
         except BaseException as primary:
             self._handle_failed_settings(primary, ch, alias, requested, switch_off)
             raise
         if output_enabled:
-            self._enable_output_or_switch_off(ch_num, alias)
+            self._enable_output(ch, alias, leave_on=leave_on)
         return {
             "channel": ch_num,
             "voltage_V": voltage_v,

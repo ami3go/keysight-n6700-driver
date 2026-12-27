@@ -27,11 +27,15 @@ Configure One Channel
   verifies its own typed writes (`settings.safety.strict_error_checking`).
 - `Configure N6700 Power Supply Channel` with `output=True` enables the output
   only after the error queue is read back empty, whatever `strict_errors` says.
-  A rejected setting leaves an OFF output OFF.
-- If a setting fails while that output is already ON, the keyword fails but the
-  output **stays ON**, so a running DUT is not cut off. The error says so and
-  lists which settings are applied, not applied or unknown, including OVP and
-  OCP. Pass `off_on_error=True` to switch the output off instead:
+  A rejected setting leaves an OFF output OFF. If enabling an OFF output fails,
+  the keyword attempts to switch it off and adds the outcome to the error.
+- If a setting, or enabling the output again, fails while that output is already
+  ON, the keyword fails but the output **stays ON**, so a running DUT is not cut
+  off. The error says `channel N output is STILL ON`, or `UNKNOWN and may still
+  be ON` when it cannot be read. For a failed setting it also lists which
+  settings are applied, not applied or unknown, including OVP and OCP. Your test
+  teardown must therefore switch the output off itself. Pass `off_on_error=True`
+  to switch the output off in the keyword instead:
 
   ```robotframework
   Configure N6700 Power Supply Channel    1    12V    1A    output=True    ovp=15V    off_on_error=True

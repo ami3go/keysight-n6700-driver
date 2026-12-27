@@ -193,6 +193,14 @@ class AcquisitionCoordinator:
     def _is_output_off(cmd: str) -> bool:
         return bool(re.match(r"^(OUTP(?:UT)?)(?:\s|:STAT(?:E)?\s)(?:OFF|0)(?:\s*,|$)", cmd))
 
+    @classmethod
+    def is_only_output_off(cls, command: str) -> bool:
+        """Whether ``command`` does nothing except switch outputs off."""
+        units = _program_message_units(command)
+        return bool(units) and all(
+            cls._is_output_off(unit) and cls._is_exempt(unit) for unit in units or ()
+        )
+
     @staticmethod
     def _is_emergency_abort(cmd: str) -> bool:
         # Only the source-transient abort is safety-relevant; ABOR:ACQ from a
