@@ -6,8 +6,8 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, suppress
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,6 +158,11 @@ class _AliasFacade:
 
     def operation_lock(self) -> AbstractContextManager[None]:
         return self._driver._operation_lock(alias=self._alias)
+
+    def alias_lock(self) -> AbstractContextManager[bool]:
+        # Unlike operation_lock() this needs no live session, so a stale handle
+        # still reports its own error (stale token, superseded wait).
+        return self._driver._alias_lock(self._alias)
 
     def _measure_power(self, channel: int) -> PowerMeasurement:
         return self._driver._measure_power(channel, alias=self._alias)
@@ -503,16 +508,50 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 code="LPDS-DEV-005",
             )
 
+    @contextmanager
+    def _alias_lock_output_off_first(
+        self, key: str, switch_off: Callable[[ScpiSession, float | None], object]
+    ) -> Iterator[None]:
+        """Take the alias lock for an output-off; if it is busy, switch off before waiting.
+
+        A transient call holds the alias for all of its commands and must not
+        keep an output ON meanwhile. ``switch_off`` needs only the core client
+        lock, innermost in the lock order, so it goes out between two commands
+        of the holder. It proves nothing: the holder may still switch an output
+        on, so the caller repeats and verifies the output-off under the lock.
+        """
+        lock = self._alias_lock(key)
+        if not lock.acquire(blocking=False):
+            entry = self._aliases.get(key)
+            if entry is not None:
+                try:
+                    switch_off(entry.session, entry.io_timeout_s)
+                except Exception as exc:
+                    _log.warning("early output-off on busy alias %r failed: %s", key, exc)
+            lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _write_all_outputs_off(session: ScpiSession, timeout_s: float | None) -> tuple[int, str]:
+        """Send ``OUTP OFF`` for every channel; return their count and channel list."""
+        count = parse_int(session.client.query("SYST:CHAN:COUN?", timeout_s=timeout_s))
+        if count < 1:
+            return 0, ""
+        chanlist = "(@1)" if count == 1 else f"(@1:{count})"
+        session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout_s)
+        return count, chanlist
+
     def _shutdown_session(self, alias: str, session: ScpiSession) -> ShutdownResult:
         """Guard-free and state-machine-free shutdown for emergency/lifecycle use."""
         entry = self._aliases.get(alias)
         timeout = entry.io_timeout_s if entry is not None else None
         with translated(operation="shutdown"):
-            count = parse_int(session.client.query("SYST:CHAN:COUN?", timeout_s=timeout))
+            count, chanlist = self._write_all_outputs_off(session, timeout)
             if count < 1:
                 return ShutdownResult()
-            chanlist = "(@1)" if count == 1 else f"(@1:{count})"
-            session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout)
             session.client.query("*OPC?", timeout_s=timeout)
             response = session.client.query(f"OUTP? {chanlist}", timeout_s=timeout)
             raw_states = parse_csv(response)
@@ -850,6 +889,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         left by an earlier command. The command has already been sent by then,
         so an output-off still takes effect. ``set_strict_error_checking(False)``
         skips only the error-queue check: the digitizer lease always applies.
+        If another thread is using the alias, an output-off is sent at once and
+        again when the alias is free.
         """
         key = self._resolve_alias(alias)
         strict = self._strict_error_checking
@@ -869,7 +910,15 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                     scpi_errors=[(item.code, item.message) for item in errors],
                 )
 
-        self._execute_operation(operation, action, alias=key, required_states=_CONNECTED_STATES)
+        alias_lock: AbstractContextManager[Any] = nullcontext()
+        if self._digitize_leases.is_only_output_off(command):
+            alias_lock = self._alias_lock_output_off_first(
+                key, lambda session, timeout_s: session.client.write(command, timeout_s=timeout_s)
+            )
+        with alias_lock:
+            self._execute_operation(
+                operation, action, alias=key, required_states=_CONNECTED_STATES
+            )
 
     def _query_binary_scpi(
         self,
@@ -2755,7 +2804,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def shutdown_all(self, alias: str | None = None) -> ShutdownResult:
         key = self._resolve_alias(alias)
-        with self._alias_lock(key):
+        with self._alias_lock_output_off_first(key, self._write_all_outputs_off):
             entry = self._entry(key)  # under the lock: a replace may have just finished
             installed = self._discovery.get(key, _AliasDiscovery()).channels
             # No error-queue I/O until the outputs are off: a slow or failing

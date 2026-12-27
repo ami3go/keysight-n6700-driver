@@ -171,7 +171,8 @@ class BaseInstrument:
         self._metadata = metadata
         self._registry = SessionRegistry()
         self._aliases: dict[str, _AliasEntry] = {}
-        # Lock order: alias lock -> _registry_lock. The registry lock is a leaf
+        # Lock order: alias lock -> a channel's transient/profile lock, and
+        # alias lock -> _registry_lock. The registry lock is a leaf
         # guarding the alias maps only: never take an alias lock or perform
         # instrument I/O while holding it, and never hold two alias locks
         # (connecting is refused in that case, see _connect_transaction).
