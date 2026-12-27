@@ -173,7 +173,8 @@ class BaseInstrument:
         self._aliases: dict[str, _AliasEntry] = {}
         # Lock order: alias lock -> _registry_lock. The registry lock is a leaf
         # guarding the alias maps only: never take an alias lock or perform
-        # instrument I/O while holding it, and never hold two alias locks.
+        # instrument I/O while holding it, and never hold two alias locks
+        # (connecting is refused in that case, see _connect_transaction).
         self._registry_lock = threading.RLock()
         self._alias_locks: dict[str, threading.RLock] = {}
         super().__init__(**kwargs)  # cooperative: keywords are for the mixins
@@ -237,6 +238,38 @@ class BaseInstrument:
                     code="LPDS-CON-001",
                 )
 
+    @contextmanager
+    def _connect_transaction(self, key: str, *, replace: bool) -> Iterator[None]:
+        """Hold the lock of ``key`` alone for a whole connect.
+
+        Reentrant, so a driver can extend it over its post-open steps: until it
+        ends no other thread can replace or close the session being set up.
+        """
+        with self._registry_lock:
+            locks = dict(self._alias_locks)
+        # Waiting for a second alias lock can deadlock against a thread taking
+        # them in the reverse order. Only connecting is refused: a disconnect
+        # switches outputs off and must never be turned away by this rule.
+        held = sorted(
+            name
+            for name, lock in locks.items()
+            # What threading.Condition uses too; there is no public equivalent.
+            if name != key and lock._is_owned()  # type: ignore[attr-defined]
+        )
+        if held:
+            raise DriverPreconditionError(
+                f"cannot connect alias {key!r} while holding alias {held[0]!r}: "
+                "finish the operation on that alias first",
+                code="LPDS-STA-009",
+            )
+        if not replace:
+            # Refuse at once rather than wait out a long operation on the alias.
+            self._require_alias_free(key)
+        with self._alias_lock(key):
+            if not replace:
+                self._require_alias_free(key)
+            yield
+
     def _set_state(self, alias: str, new_state: SessionState) -> None:
         entry = self._aliases[alias]
         current = entry.state
@@ -259,12 +292,7 @@ class BaseInstrument:
         **options: Any,
     ) -> ScpiSession:
         key = self._key(alias)
-        if not replace:
-            # Refuse at once rather than wait out a long operation on the alias.
-            self._require_alias_free(key)
-        with self._alias_lock(key):
-            if not replace:
-                self._require_alias_free(key)
+        with self._connect_transaction(key, replace=replace):
             # Build everything that can reject the arguments before touching a
             # session being replaced: a typo must not switch its outputs off.
             build = self._build_transport(
