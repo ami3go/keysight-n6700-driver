@@ -871,9 +871,11 @@ class SimN6700Instrument:
         """Reject a malformed channel list or one that names an uninstalled channel."""
         if self.mainframe_global_arb_trigger and unit.upper().startswith("TRIG:ARB:SOUR"):
             return  # takes no channel list at all; the command itself answers -108
-        match = _CHANNEL_LIST.search(unit)
-        if match is None or not match.group(1).strip():
+        if "(@" not in unit:
             return
+        match = _CHANNEL_LIST.search(unit)
+        if match is None:
+            raise _RejectedMessageError(-102, "Syntax error: unclosed channel list")
         for item in match.group(1).split(","):
             bounds = _CHANNEL_ITEM.fullmatch(item)
             if bounds is None:
