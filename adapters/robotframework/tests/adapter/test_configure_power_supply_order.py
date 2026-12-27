@@ -296,3 +296,19 @@ def test_bad_off_on_error_is_refused_before_any_write(
     with pytest.raises(ValueError):
         library.configure_n6700_power_supply_channel(1, "12V", "1A", off_on_error="maybe")
     assert _writes(seen) == []
+
+
+@pytest.mark.parametrize("mode", ["voltage", "current"])
+def test_smu_keywords_never_energize_after_a_rejected_setting(
+    library: KeysightN6700Library, intercept: Intercept, mode: str
+) -> None:
+    """Issue #100: ``strict_errors=False`` used to skip the check before ``OUTP ON``."""
+    header = "VOLT:PROT:REM" if mode == "voltage" else "VOLT:LIM"
+    seen = intercept(lambda command: command.split()[0] == header, -222)
+    with pytest.raises(DriverCommandRejectedError):
+        if mode == "voltage":
+            library.configure_n6700_smu_voltage_priority(2, "3.3V", "0.2A", "5V", output=True)
+        else:
+            library.configure_n6700_smu_current_priority(2, "0.1A", "5V", output=True)
+    assert not [command for command in seen if command.startswith("OUTP ON")]
+    assert library.get_n6700_output_state(2) is False

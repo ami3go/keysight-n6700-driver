@@ -3,11 +3,20 @@
 - `connect()` is non-invasive: no reset, no output changes, no protection
   clear, no nonvolatile writes, unless explicitly requested
   (`reset_on_connect=True`, `clear_errors_on_connect=True`).
-- Typed setpoint methods (`set_dc_voltage`, `set_dc_current`,
-  `configure_smu_voltage_priority`, ...) never enable an output or load
-  input. `enable_output()` / channel `.set_input(True)` are separate,
-  explicit calls, so a script cannot accidentally energize a channel while
-  only meaning to program it.
+- Typed setpoint methods (`set_dc_voltage`, `set_dc_current`, ...) never
+  enable an output or load input. `enable_output()` / channel
+  `.set_input(True)` are separate, explicit calls, so a script cannot
+  accidentally energize a channel while only meaning to program it. Some
+  `configure_*` methods can also enable, but only when asked to
+  (`output=True`, `input_on=True`); the default is off.
+- `configure_smu_voltage_priority(output=True)` and
+  `configure_smu_current_priority(output=True)` enable the output last, after
+  reading the SCPI error queue back empty, and verify it with `*OPC?` and
+  `OUTP?`. This holds with `verify=False` and with strict error checking off:
+  `verify=False` skips the check only in a call that does not energize. A
+  failed setting never switches the output on. If the output was already ON it
+  stays ON and the error says so; if enabling an OFF output fails, the driver
+  attempts output-off and adds the outcome to the error.
 - Changing a source range while the output is ON may cause a temporary output
   dropout, so every typed source method that takes a range
   (`set_voltage_range`, `set_current_range`, and the `voltage_range=` /
