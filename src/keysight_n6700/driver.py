@@ -572,6 +572,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     ) -> dict[str, Any]:
         """Connect using ``visa``, ``usb``, ``ethernet``/``socket``, or ``simulated``.
 
+        Opening, reset, error clearing and discovery are one transaction: calls
+        on the same alias from other threads wait until it has finished. Other
+        aliases are not affected.
+
         Args:
             resource: VISA resource string, hostname, or IP address. Ignored
                 for ``connection_type="simulated"``.
@@ -625,35 +629,38 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             raise DriverArgumentValueError(f"unknown connect() options: {sorted(options)}")
         effective_timeout = timeout_s if timeout_s is not None else self._default_timeout_s
 
-        self._connect_session(
-            alias=key,
-            resource=str(resource or ""),
-            connection_type=connection_type,
-            replace=replace_existing,
-            probe=False,
-            timeout_s=effective_timeout,
-            port=port,
-            protocol_trace=protocol_trace,
-            protocol_trace_redactor=protocol_trace_redactor,
-            **simulation_options,
-        )
-        self._discovery[key] = _AliasDiscovery()
-        try:
-            if reset_on_connect:
+        # One transaction: the reset, discovery and failure cleanup below may only
+        # ever act on the session opened here, never on another thread's.
+        with self._connect_transaction(key, replace=replace_existing):
+            self._connect_session(
+                alias=key,
+                resource=str(resource or ""),
+                connection_type=connection_type,
+                replace=replace_existing,
+                probe=False,
+                timeout_s=effective_timeout,
+                port=port,
+                protocol_trace=protocol_trace,
+                protocol_trace_redactor=protocol_trace_redactor,
+                **simulation_options,
+            )
+            self._discovery[key] = _AliasDiscovery()
+            try:
+                if reset_on_connect:
+                    if clear_errors_on_connect:
+                        # An old error must not make the checked *RST look rejected.
+                        self.clear_device_errors(alias=key)
+                    self.reset_device(alias=key)
                 if clear_errors_on_connect:
-                    # An old error must not make the checked *RST look rejected.
                     self.clear_device_errors(alias=key)
-                self.reset_device(alias=key)
-            if clear_errors_on_connect:
-                self.clear_device_errors(alias=key)
-            if discover:
-                self.discover_modules(alias=key)
-            return self.get_connection_state(alias=key)
-        except BaseException:
-            with suppress(Exception):
-                self._disconnect_session(key, raise_on_error=False)
-            self._discovery.pop(key, None)
-            raise
+                if discover:
+                    self.discover_modules(alias=key)
+                return self.get_connection_state(alias=key)
+            except BaseException:
+                with suppress(Exception):
+                    self._disconnect_session(key, raise_on_error=False)
+                self._discovery.pop(key, None)
+                raise
 
     @capability(
         "connection.session.close",
