@@ -28,6 +28,14 @@
   `set_auto_shutdown_on_disconnect(False)` was called — use that only when
   another safety controller (external interlock, a bench manager) already
   owns output state.
+- `disconnect()`, `disconnect_all()` and `connect(replace=True)` do not wait with
+  outputs ON for a call another thread is making on that alias, such as arming a
+  transient. They send `OUTP OFF` at once, between two of its commands, then wait
+  and do the normal verified shutdown. Nothing is sent early if the shutdown on
+  disconnect is off or a digitizer capture is held. The early output-off is never
+  the confirmation: if the shutdown cannot be verified afterwards, a disconnect
+  raises and a replacement logs an error. `disconnect_all()` closes its sessions
+  one after the other, so this applies to each session when its turn comes.
 - `n6700ctl` changes only the channels a command targets: closing its session
   does not switch off other channels, even when connecting fails. Only
   `shutdown-all` and `output-off` on all channels (its default) keep the

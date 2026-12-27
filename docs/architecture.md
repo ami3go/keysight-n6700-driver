@@ -63,7 +63,7 @@ lock. `_registry_lock` is a leaf that may be taken at any point.
   lock or perform instrument I/O while holding it, so one slow or unreachable
   instrument cannot block another alias.
 
-`connect(replace=True)` builds the new, unopened session first, so invalid
+`connect(replace=True)` builds the new, unopened session before it waits for the alias, so invalid
 arguments or an active acquisition are rejected with the old session untouched.
 Only then is the old session shut down and closed, and the new one opened.
 
@@ -80,9 +80,15 @@ the outputs are off. A typed call may hold the alias lock for many commands, so
 `shutdown_all()` and a typed output-off do not wait for it with outputs ON: if the
 alias is busy they first send `OUTP OFF` under the core client lock only, between two
 commands of the other call. They then take the alias lock and do the normal, verified
-output-off. The early one is best effort and never replaces it. A `disconnect()` waits
-for the call in progress first, because it may be refused or configured to leave the
-outputs alone.
+output-off. The early one is best effort and never replaces it.
+
+`disconnect()`, `disconnect_all()` and `connect(replace=True)` do the same through
+`_teardown_lock()`, but only when the teardown is certain to go ahead: the shutdown on
+disconnect is enabled, no capture holds the digitizer lease and, for a replacement, the
+arguments were accepted. From that check until the teardown holds the alias lock, new
+captures on the alias are refused, because one could otherwise get the teardown refused
+after its outputs were switched off. If the early output-off fails and the session does
+not survive it, the teardown reports `LPDS-SAF-010` (a replacement logs it).
 
 ## Beyond the transport/session layer
 

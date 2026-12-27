@@ -39,6 +39,7 @@ from .base import (
     DriverMetadata,
     SessionState,
     TransportBuild,
+    _PreparedSession,
 )
 from .capability_model import CapabilityDiscoveryMixin, capability
 from .channel import (
@@ -511,7 +512,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     @contextmanager
     def _alias_lock_output_off_first(
         self, key: str, switch_off: Callable[[ScpiSession, float | None], object]
-    ) -> Iterator[None]:
+    ) -> Iterator[Exception | None]:
         """Take the alias lock for an output-off; if it is busy, switch off before waiting.
 
         A transient call holds the alias for all of its commands and must not
@@ -519,7 +520,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         lock, innermost in the lock order, so it goes out between two commands
         of the holder. It proves nothing: the holder may still switch an output
         on, so the caller repeats and verifies the output-off under the lock.
+        Yields the error if ``switch_off`` failed.
         """
+        failure: Exception | None = None
         lock = self._alias_lock(key)
         if not lock.acquire(blocking=False):
             entry = self._aliases.get(key)
@@ -527,12 +530,37 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 try:
                     switch_off(entry.session, entry.io_timeout_s)
                 except Exception as exc:
+                    failure = exc
                     _log.warning("early output-off on busy alias %r failed: %s", key, exc)
             lock.acquire()
         try:
-            yield
+            yield failure
         finally:
             lock.release()
+
+    @contextmanager
+    def _teardown_lock(self, key: str) -> Iterator[Exception | None]:
+        """Like ``shutdown_all()``, do not wait for a busy alias with outputs ON.
+
+        Only a teardown that is certain to go ahead may touch the outputs early:
+        not with the shutdown on disconnect turned off, and not while a capture
+        could get it refused. New captures are held off until this thread has
+        the alias lock, which keeps them out from then on.
+        """
+
+        def switch_off(session: ScpiSession, timeout_s: float | None) -> None:
+            if self._auto_shutdown_on_disconnect and self._digitize_leases.announce_close(key):
+                self._write_all_outputs_off(session, timeout_s)
+
+        try:
+            with self._alias_lock_output_off_first(key, switch_off) as failure:
+                self._digitize_leases.withdraw_close(key)
+                if failure is not None:
+                    # Only the verified shutdown that follows may report success.
+                    self._last_shutdown[key] = ShutdownResult()
+                yield failure
+        finally:
+            self._digitize_leases.withdraw_close(key)
 
     @staticmethod
     def _write_all_outputs_off(session: ScpiSession, timeout_s: float | None) -> tuple[int, str]:
@@ -668,20 +696,29 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             raise DriverArgumentValueError(f"unknown connect() options: {sorted(options)}")
         effective_timeout = timeout_s if timeout_s is not None else self._default_timeout_s
 
-        # One transaction: the reset, discovery and failure cleanup below may only
-        # ever act on the session opened here, never on another thread's.
-        with self._connect_transaction(key, replace=replace_existing):
-            self._connect_session(
-                alias=key,
+        def prepare() -> _PreparedSession:
+            return self._prepare_session(
+                key,
                 resource=str(resource or ""),
                 connection_type=connection_type,
-                replace=replace_existing,
-                probe=False,
                 timeout_s=effective_timeout,
                 port=port,
                 protocol_trace=protocol_trace,
                 protocol_trace_redactor=protocol_trace_redactor,
                 **simulation_options,
+            )
+
+        # One transaction: the reset, discovery and failure cleanup below may only
+        # ever act on the session opened here, never on another thread's.
+        with self._connect_transaction(
+            key, replace=replace_existing, prepare=prepare
+        ) as prepared:
+            self._connect_session(
+                key,
+                prepared,
+                resource=str(resource or ""),
+                probe=False,
+                timeout_s=effective_timeout,
             )
             self._discovery[key] = _AliasDiscovery()
             try:
@@ -712,12 +749,15 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         if alias is None and not self._aliases:
             return
         key = self._resolve_alias(alias)
-        with self._entry(key).lock:
+        self._entry(key)  # an unknown alias is refused before waiting
+        with self._teardown_lock(key) as early_off_failure:
             self._reconcile_terminal_transport_lease(key)
             self._recover_abandoned_digitize(key, "disconnect")
             self._digitize_leases.require_idle(key, "disconnect")
             try:
-                self._disconnect_session(key, raise_on_error=True)
+                self._disconnect_session(
+                    key, raise_on_error=True, early_off_failure=early_off_failure
+                )
             finally:
                 self._discovery.pop(key, None)
 
@@ -736,11 +776,14 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         failures: list[tuple[str, BaseException]] = []
         for alias in list(self._aliases):
             try:
-                with self._entry(alias).lock:
+                self._entry(alias)
+                with self._teardown_lock(alias) as early_off_failure:
                     self._reconcile_terminal_transport_lease(alias)
                     self._recover_abandoned_digitize(alias, "disconnect_all")
                     self._digitize_leases.require_idle(alias, "disconnect_all")
-                    self._disconnect_session(alias, raise_on_error=True)
+                    self._disconnect_session(
+                        alias, raise_on_error=True, early_off_failure=early_off_failure
+                    )
             except BaseException as exc:
                 failures.append((alias, exc))
             finally:

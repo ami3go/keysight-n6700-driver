@@ -20,10 +20,12 @@ from scpi_driver_core.transport.models import TransportState
 
 from ._translate import translated
 from .exceptions import (
+    OPERATOR_ACTION_REQUIRED,
     RECONNECT_REQUIRED,
     DriverConnectionError,
     DriverError,
     DriverInternalError,
+    DriverOperationUncertainError,
     DriverPreconditionError,
     DriverStateError,
 )
@@ -154,6 +156,16 @@ class TransportBuild:
 
 
 @dataclass
+class _PreparedSession:
+    """An unopened session whose arguments were accepted."""
+
+    build: TransportBuild
+    session: ScpiSession
+    adopted: bool = False  # an alias entry now owns ``build.release``
+    early_off_failure: Exception | None = None
+
+
+@dataclass
 class _AliasEntry:
     session: ScpiSession
     resource: str
@@ -240,11 +252,26 @@ class BaseInstrument:
                 )
 
     @contextmanager
-    def _connect_transaction(self, key: str, *, replace: bool) -> Iterator[None]:
+    def _teardown_lock(self, key: str) -> Iterator[Exception | None]:
+        """Take the alias lock to close the session of ``key``.
+
+        A driver may act on the outputs while it waits for a busy alias. If
+        that failed, it yields the error for :meth:`_disconnect_session`.
+        """
+        with self._alias_lock(key):
+            yield None
+
+    @contextmanager
+    def _connect_transaction(
+        self, key: str, *, replace: bool, prepare: Callable[[], _PreparedSession]
+    ) -> Iterator[_PreparedSession]:
         """Hold the lock of ``key`` alone for a whole connect.
 
-        Reentrant, so a driver can extend it over its post-open steps: until it
-        ends no other thread can replace or close the session being set up.
+        It covers the driver's post-open steps too: until it ends no other
+        thread can replace or close the session being set up. ``prepare`` runs
+        before the wait for the lock, so that everything that can reject the
+        arguments does so before the outputs of a session being replaced are
+        touched: a typo must not switch them off.
         """
         with self._registry_lock:
             locks = dict(self._alias_locks)
@@ -266,10 +293,18 @@ class BaseInstrument:
         if not replace:
             # Refuse at once rather than wait out a long operation on the alias.
             self._require_alias_free(key)
-        with self._alias_lock(key):
-            if not replace:
-                self._require_alias_free(key)
-            yield
+        prepared = prepare()
+        try:
+            with self._teardown_lock(key) if replace else self._alias_lock(key) as early_off:
+                if not replace:
+                    self._require_alias_free(key)
+                elif isinstance(early_off, Exception):
+                    prepared.early_off_failure = early_off
+                yield prepared
+        finally:
+            if not prepared.adopted:
+                with suppress(Exception):
+                    prepared.build.release()
 
     def _set_state(self, alias: str, new_state: SessionState) -> None:
         entry = self._aliases[alias]
@@ -281,74 +316,84 @@ class BaseInstrument:
             )
         entry.state = new_state
 
-    def _connect_session(
+    def _prepare_session(
         self,
+        key: str,
         *,
-        alias: str,
         resource: str,
         connection_type: str,
-        replace: bool,
-        probe: bool,
         timeout_s: float | None,
         **options: Any,
+    ) -> _PreparedSession:
+        """Build an unopened session; every invalid argument is rejected here."""
+        build = self._build_transport(
+            alias=key, resource=resource, connection_type=connection_type, **options
+        )
+        try:
+            with translated(operation="connect"):
+                client = ScpiClient(build.transport, timeout_s=timeout_s)
+                session = ScpiSession(
+                    key, client, communication_timeout_s=timeout_s, tracer=build.tracer
+                )
+        except BaseException:
+            with suppress(Exception):
+                build.release()
+            raise
+        return _PreparedSession(build, session)
+
+    def _connect_session(
+        self,
+        key: str,
+        prepared: _PreparedSession,
+        *,
+        resource: str,
+        probe: bool,
+        timeout_s: float | None,
     ) -> ScpiSession:
-        key = self._key(alias)
-        with self._connect_transaction(key, replace=replace):
-            # Build everything that can reject the arguments before touching a
-            # session being replaced: a typo must not switch its outputs off.
-            build = self._build_transport(
-                alias=key, resource=resource, connection_type=connection_type, **options
-            )
-            try:
-                with translated(operation="connect"):
-                    client = ScpiClient(build.transport, timeout_s=timeout_s)
-                    session = ScpiSession(
-                        key,
-                        client,
-                        communication_timeout_s=timeout_s,
-                        tracer=build.tracer,
-                    )
-                previous = self._aliases.get(key)
-                if previous is not None:
-                    # A lease check outside the session's operation lock can race
-                    # a new acquisition; validate and tear down the same old
-                    # session while its lock is held.
-                    self._require_session_replacement_allowed(key, previous.session)
-                    self._disconnect_session(key, raise_on_error=False)
-            except BaseException:
-                with suppress(Exception):
-                    build.release()
-                raise
+        """Close the session being replaced, if any, and open the prepared one.
 
-            entry = _AliasEntry(
-                session=session,
-                resource=resource,
-                lock=self._alias_lock(key),
-                release=build.release,
-                state=SessionState.CONNECTING,
-                io_timeout_s=timeout_s,
+        Runs inside :meth:`_connect_transaction`.
+        """
+        build, session = prepared.build, prepared.session
+        previous = self._aliases.get(key)
+        if previous is not None:
+            # A lease check outside the alias lock can race a new acquisition;
+            # validate and tear down the same old session under the lock.
+            self._require_session_replacement_allowed(key, previous.session)
+            self._disconnect_session(
+                key, raise_on_error=False, early_off_failure=prepared.early_off_failure
             )
 
-            try:
-                with translated(operation="connect"):
-                    session.open(probe=probe, validate_identity=self._validate_from_core)
-                    # Publish only a verified session; the registry lock is
-                    # not held during the I/O above.
-                    with self._registry_lock:
-                        self._registry.register(key, session, replace=True)
-                        self._aliases[key] = entry
-                self._set_state(key, SessionState.CONNECTED)
-                self._on_connected(key, session)
-                return session
-            except BaseException:
-                with suppress(Exception):
-                    session.close()
-                self._unpublish(key)
-                with suppress(Exception):
-                    self._on_disconnected(key)
-                with suppress(Exception):
-                    entry.release()
-                raise
+        entry = _AliasEntry(
+            session=session,
+            resource=resource,
+            lock=self._alias_lock(key),
+            release=build.release,
+            state=SessionState.CONNECTING,
+            io_timeout_s=timeout_s,
+        )
+        prepared.adopted = True
+
+        try:
+            with translated(operation="connect"):
+                session.open(probe=probe, validate_identity=self._validate_from_core)
+                # Publish only a verified session; the registry lock is
+                # not held during the I/O above.
+                with self._registry_lock:
+                    self._registry.register(key, session, replace=True)
+                    self._aliases[key] = entry
+            self._set_state(key, SessionState.CONNECTED)
+            self._on_connected(key, session)
+            return session
+        except BaseException:
+            with suppress(Exception):
+                session.close()
+            self._unpublish(key)
+            with suppress(Exception):
+                self._on_disconnected(key)
+            with suppress(Exception):
+                entry.release()
+            raise
 
     def _unpublish(self, key: str) -> None:
         """Drop ``key`` from both alias maps; the caller holds its alias lock."""
@@ -368,7 +413,15 @@ class BaseInstrument:
             }
         )
 
-    def _disconnect_session(self, alias: str, *, raise_on_error: bool) -> None:
+    def _disconnect_session(
+        self, alias: str, *, raise_on_error: bool, early_off_failure: Exception | None = None
+    ) -> None:
+        """Shut down and close the session of ``alias``.
+
+        ``early_off_failure`` is what :meth:`_teardown_lock` yielded. If the
+        session did not survive it, the safe state cannot be verified any more
+        and this reports that instead of an ordinary disconnect.
+        """
         key = self._key(alias)
         # While still connected, attempt the best-effort source/load safe
         # state. CLOSING disallows typed SCPI calls and must not be entered
@@ -390,6 +443,14 @@ class BaseInstrument:
                 except BaseException as exc:
                     failure = exc
                     _log.error("safe state NOT confirmed for alias %r: %s", key, exc)
+            elif early_off_failure is not None:
+                failure = DriverOperationUncertainError(
+                    "safe state not confirmed on disconnect: the session was lost and the "
+                    f"output-off failed: {early_off_failure}",
+                    code="LPDS-SAF-010",
+                    recovery_action=OPERATOR_ACTION_REQUIRED,
+                )
+                _log.error("safe state NOT confirmed for alias %r: %s", key, failure)
 
             with suppress(DriverStateError):
                 self._set_state(key, SessionState.CLOSING)

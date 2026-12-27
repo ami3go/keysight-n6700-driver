@@ -18,8 +18,14 @@ from typing import Any
 
 import pytest
 
-from keysight_n6700 import N6700, DriverError, DriverPreconditionError
+from keysight_n6700 import (
+    N6700,
+    DriverError,
+    DriverOperationUncertainError,
+    DriverPreconditionError,
+)
 from keysight_n6700.acquisition_lease import AcquisitionCoordinator
+from keysight_n6700.exceptions import DriverResourceBusyError
 
 _JOIN_S = 3.0
 _BLOCKED_S = 0.2
@@ -205,12 +211,14 @@ def test_transient_call_and_teardown_do_not_deadlock(
         action = getattr(drv, teardown)
     other = paused.race(action, drv, "_apply_safe_state")
 
-    # The call that came first finished on the live session, then the teardown ran.
-    # Only a completion wait reads the status once more after its locked check, so the
-    # teardown may have closed the session by then.
+    # The teardown switches the output off early. Only the calls that need it ON may
+    # fail for that; a completion wait may also find the session closed at its last
+    # status read, which is outside the locked check.
     if paused.worker.error is not None:
-        assert name == "wait_complete"
-        assert isinstance(paused.worker.error, DriverPreconditionError)
+        assert name in {"arm", "wait_complete"}
+        assert isinstance(
+            paused.worker.error, (DriverPreconditionError, DriverOperationUncertainError)
+        )
     assert other.error is None
     shutdown = drv.get_last_shutdown_result("default")
     assert shutdown is not None and shutdown.success
@@ -385,3 +393,201 @@ def test_waiting_for_a_transient_does_not_hold_up_shutdown(channel: int) -> None
     assert isinstance(waiter.error, DriverError)  # superseded by the shutdown's abort
     assert drv.channel(channel)._get_enable_state() is False
     drv.disconnect()
+
+
+# -- early output-off for a teardown --------------------------------------------
+
+_TEARDOWNS = ["disconnect", "disconnect_all", "replace"]
+
+
+def _teardown(drv: N6700, name: str, **options: Any) -> Callable[[], Any]:
+    if name == "replace":
+        return partial(drv.connect, connection_type="simulated", replace=True, **options)
+    action: Callable[[], Any] = getattr(drv, name)
+    return action
+
+
+def _wait_until(condition: Callable[[], bool], timeout_s: float = _JOIN_S) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+def _offs(transport: Any) -> list[str]:
+    return [command for command in transport.history if command.startswith("OUTP OFF")]
+
+
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+@pytest.mark.parametrize("channel", [SOURCE, LOAD])
+def test_teardown_does_not_wait_for_an_arm_with_the_output_on(channel: int, teardown: str) -> None:
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    paused = _Paused(drv, channel, "arm", "arm")
+    transport.clear_history()
+    other = _Worker(_teardown(drv, teardown))
+    other.start()
+    try:
+        assert _wait_until(lambda: not transport.instrument.channels[channel].enabled)
+        assert paused.worker.is_alive()  # still paused inside the locked block
+        assert drv._session(None).transport is transport  # only the output-off went ahead
+    finally:
+        paused.gate.go.set()
+    _join(paused.worker, other)
+    assert isinstance(paused.worker.error, DriverPreconditionError)  # its output is OFF
+    assert other.error is None
+    assert _offs(transport) == ["OUTP OFF,(@1:2)"] * 2  # early, then verified
+    shutdown = drv.get_last_shutdown_result("default")
+    assert shutdown is not None and shutdown.success and len(shutdown.results) == 2
+    drv.disconnect_all()
+
+
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+def test_teardown_sends_one_output_off_when_the_alias_is_free(teardown: str) -> None:
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    transport.clear_history()
+    _teardown(drv, teardown)()
+    assert _offs(transport) == ["OUTP OFF,(@1:2)"]
+    drv.disconnect_all()
+
+
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+def test_teardown_without_auto_shutdown_sends_no_output_off(teardown: str) -> None:
+    drv = _bench()
+    drv.set_auto_shutdown_on_disconnect(False)
+    transport: Any = drv._session(None).transport
+    paused = _Paused(drv, SOURCE, "arm", "arm")
+    transport.clear_history()
+    other = _Worker(_teardown(drv, teardown))
+    other.start()
+    other.join(_BLOCKED_S)
+    paused.gate.go.set()
+    _join(paused.worker, other)
+    assert paused.worker.error is None and other.error is None
+    assert _offs(transport) == []
+    assert transport.instrument.channels[SOURCE].enabled is True
+    drv.disconnect_all()
+
+
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+def test_teardown_refused_by_a_live_capture_sends_no_output_off(teardown: str) -> None:
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    drv.enable_output(SOURCE)
+    load = drv.load(LOAD)
+    load.configure_digitize("voltage", points=10, interval_s=20.48e-6)
+    transport.clear_history()
+    other = _Worker(_teardown(drv, teardown))
+    with drv._alias_lock("default"):
+        other.start()
+        other.join(_BLOCKED_S)
+    _join(other)
+    expected = DriverOperationUncertainError if teardown == "disconnect_all" else DriverResourceBusyError
+    assert isinstance(other.error, expected)
+    assert _offs(transport) == []
+    assert transport.instrument.channels[SOURCE].enabled is True
+    load.abort_digitize()
+    drv.disconnect()
+
+
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+def test_no_capture_can_start_between_the_early_output_off_and_the_teardown(teardown: str) -> None:
+    """It would get the teardown refused after its outputs were switched off."""
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    drv.enable_output(SOURCE)
+    other = _Worker(_teardown(drv, teardown))
+    with drv._alias_lock("default"):
+        other.start()
+        assert _wait_until(lambda: not transport.instrument.channels[SOURCE].enabled)
+        with pytest.raises(DriverResourceBusyError, match="closing"):
+            drv.load(LOAD).configure_digitize("voltage", points=10, interval_s=20.48e-6)
+    _join(other)
+    assert other.error is None
+    # The hold ends with the wait: a later session can capture again.
+    drv.connect(
+        connection_type="simulated",
+        replace=True,
+        models={SOURCE: "N6762A", LOAD: "N6791A"},
+        mainframe_model="N6705C",
+    )
+    drv.load(LOAD).configure_digitize("voltage", points=10, interval_s=20.48e-6)
+    drv.load(LOAD).abort_digitize()
+    drv.disconnect()
+
+
+@pytest.mark.parametrize("options", [{"timeout_s": -1.0}, {"models": {3: "N6762A"}}])
+def test_replace_with_invalid_arguments_sends_no_early_output_off(options: dict[str, Any]) -> None:
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    drv.enable_output(SOURCE)
+    transport.clear_history()
+    other = _Worker(_teardown(drv, "replace", **options))
+    with drv._alias_lock("default"):
+        other.start()
+        other.join(_BLOCKED_S)
+    _join(other)
+    assert other.error is not None
+    assert _offs(transport) == []
+    assert drv.get_output_state(SOURCE) is True
+    drv.disconnect()
+
+
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+def test_early_output_off_is_not_the_confirmation(teardown: str) -> None:
+    """An output switched on again after the early OFF is switched off and verified."""
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    drv.enable_output(SOURCE)
+    other = _Worker(_teardown(drv, teardown))
+    with drv._alias_lock("default"):
+        other.start()
+        assert _wait_until(lambda: not transport.instrument.channels[SOURCE].enabled)
+        drv.enable_output(SOURCE)
+    _join(other)
+    assert other.error is None
+    assert transport.instrument.channels[SOURCE].enabled is False
+    drv.disconnect_all()
+
+
+@pytest.mark.parametrize("dead", [False, True], ids=["session-usable", "session-dead"])
+@pytest.mark.parametrize("teardown", _TEARDOWNS)
+def test_failed_early_output_off_never_looks_like_a_safe_state(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, teardown: str, dead: bool
+) -> None:
+    drv = _bench()
+    transport: Any = drv._session(None).transport
+    assert drv.shutdown_all().success  # an older success must not be reported again
+    drv.enable_output(SOURCE)
+    original = drv._write_all_outputs_off
+    failed = threading.Event()
+
+    def flaky(*args: Any) -> Any:
+        if failed.is_set():
+            return original(*args)
+        if dead:
+            transport.invalidate()
+        failed.set()
+        raise TimeoutError("no answer to the early output-off")
+
+    monkeypatch.setattr(drv, "_write_all_outputs_off", flaky)
+    other = _Worker(_teardown(drv, teardown))
+    with drv._alias_lock("default"):
+        other.start()
+        assert failed.wait(_JOIN_S)
+    _join(other)
+
+    assert "early output-off on busy alias 'default' failed" in caplog.text
+    shutdown = drv.get_last_shutdown_result("default")
+    assert shutdown is not None and shutdown.success is not dead
+    if dead:
+        assert "safe state NOT confirmed" in caplog.text
+    if dead and teardown != "replace":  # a replacement logs it and goes on, as before
+        assert isinstance(other.error, DriverOperationUncertainError)
+    else:
+        assert other.error is None
+    assert drv.list_connected_aliases() == (["default"] if teardown == "replace" else [])
+    drv.disconnect_all()
