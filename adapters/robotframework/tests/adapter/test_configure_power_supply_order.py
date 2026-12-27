@@ -433,3 +433,26 @@ def test_smu_keywords_never_energize_after_a_rejected_setting(
             library.configure_n6700_smu_current_priority(2, "0.1A", "5V", output=True)
     assert not [command for command in seen if command.startswith("OUTP ON")]
     assert library.get_n6700_output_state(2) is False
+
+
+def test_load_keyword_never_energizes_after_a_rejected_setting(
+    library: KeysightN6700Library, intercept: Intercept
+) -> None:
+    """Issue #109: ``strict_errors=False`` used to skip the check before the input-on."""
+    seen = intercept(lambda command: command.startswith("SIM:LOAD:CURR "), -222)
+    with pytest.raises(DriverCommandRejectedError):
+        library.configure_n6700_load_cc(3, "500mA", input_on=True)
+    assert not [command for command in seen if command.startswith("SIM:LOAD:INP O")]
+    assert library.get_n6700_load_input_state(3) is False
+
+
+def test_load_keyword_leaves_a_live_input_on_and_says_so(
+    library: KeysightN6700Library, intercept: Intercept
+) -> None:
+    library.configure_n6700_load_cc(3, "500mA", input_on=True)
+    seen = intercept(lambda command: command.startswith("SIM:LOAD:CURR "), -222)
+    with pytest.raises(DriverCommandRejectedError) as caught:
+        library.configure_n6700_load_cc(3, "1A", input_on=True)
+    assert "channel 3 output is STILL ON" in str(caught.value)
+    assert not [command for command in seen if command.startswith("SIM:LOAD:INP O")]
+    assert library.get_n6700_load_input_state(3) is True
