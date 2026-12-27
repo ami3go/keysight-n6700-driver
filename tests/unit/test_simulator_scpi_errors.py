@@ -73,11 +73,28 @@ def test_query_of_an_uninstalled_channel_gets_an_empty_reply(command: str) -> No
     assert codes(instrument) == [-222]
 
 
-@pytest.mark.parametrize("channels", ["(@x)", "(@2:1)", "(@1,)", "(@1:2:3)"])
+@pytest.mark.parametrize(
+    "channels", ["(@x)", "(@2:1)", "(@1,)", "(@1:2:3)", "(@3", "(@)", "(@  )"]
+)
 def test_malformed_channel_list_is_a_syntax_error(channels: str) -> None:
     instrument = sim()
     before = state(instrument)
     assert instrument.execute(f"OUTP ON,{channels}") is None
+    assert codes(instrument) == [-102]
+    assert state(instrument) == before
+
+
+def test_omitted_channel_list_still_defaults_to_channel_one() -> None:
+    instrument = sim()
+    instrument.execute("OUTP ON")
+    assert instrument.execute("OUTP? (@1:2)") == "1,0"
+    assert codes(instrument) == []
+
+
+def test_unclosed_query_channel_list_rejects_the_whole_message() -> None:
+    instrument = sim()
+    before = state(instrument)
+    assert instrument.execute("OUTP ON,(@2);:OUTP? (@1") == ""
     assert codes(instrument) == [-102]
     assert state(instrument) == before
 
