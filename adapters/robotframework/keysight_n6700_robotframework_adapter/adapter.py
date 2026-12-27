@@ -120,7 +120,12 @@ def _as_seconds(value: Any, *, name: str = "timeout") -> float:
 
 @not_keyword
 def _as_channel(value: Any) -> int:
-    channel = int(value)
+    try:
+        channel = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"channel must be an integer, got {value!r}") from exc
+    if isinstance(value, bool) or (not isinstance(value, str) and value != channel):
+        raise ValueError(f"channel must be an integer, got {value!r}")
     if channel < 1 or channel > 4:
         raise ValueError(f"channel must be between 1 and 4, got {channel}")
     return channel
@@ -130,8 +135,6 @@ def _as_channel(value: Any) -> int:
 def _as_channels(value: Any) -> list[int]:
     if isinstance(value, str):
         text = value.strip()
-        if not text:
-            raise ValueError("channels cannot be empty")
         if text.lower() == "all":
             return [1, 2, 3, 4]
         raw = [part for part in re.split(r"[,;\s]+", text) if part]
@@ -139,6 +142,8 @@ def _as_channels(value: Any) -> list[int]:
         raw = list(value)
     else:
         raw = [value]
+    if not raw:
+        raise ValueError("channels cannot be empty")
     channels = [_as_channel(item) for item in raw]
     if len(set(channels)) != len(channels):
         raise ValueError(f"channels contain duplicates: {channels}")
