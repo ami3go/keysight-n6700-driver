@@ -2948,17 +2948,25 @@ class SMUChannel(PowerSupplyChannel):
         output: bool = False,
         verify: bool = True,
     ) -> None:
-        self.set_smu_mode("voltage")
-        self.set_voltage_setpoint(voltage)
-        self.set_current_limit(current_limit)
-        if voltage_limit is not None:
-            self.set_ovp(voltage_limit)
-        if verify:
-            self._driver.check_errors()
-        if output:
-            self.output_on()
-            if verify:
-                self._driver.check_errors()
+        """Select voltage priority and program it; ``voltage_limit`` is the OVP level.
+
+        With ``output=True`` the output is enabled last, only after the SCPI
+        error queue has been read back empty, and its state is verified.
+        ``verify=False`` skips the error-queue check only when ``output`` is
+        false: a call that energizes the output always checks.
+
+        A failed setting raises and never switches the output on. An output
+        that was already ON is not switched off, and the error says so.
+        """
+
+        def program() -> None:
+            self.set_smu_mode("voltage")
+            self.set_voltage_setpoint(voltage)
+            self.set_current_limit(current_limit)
+            if voltage_limit is not None:
+                self.set_ovp(voltage_limit)
+
+        self._configure_priority(program, output=output, verify=verify)
 
     def configure_current_priority(
         self,
@@ -2968,15 +2976,70 @@ class SMUChannel(PowerSupplyChannel):
         output: bool = False,
         verify: bool = True,
     ) -> None:
-        self.set_smu_mode("current")
-        self.set_current_setpoint(current)
-        self.set_voltage_limit(voltage_limit)
-        if verify:
-            self._driver.check_errors()
-        if output:
-            self.output_on()
-            if verify:
+        """Select current priority and program it.
+
+        ``output`` and ``verify`` work as in :meth:`configure_voltage_priority`.
+        """
+
+        def program() -> None:
+            self.set_smu_mode("current")
+            self.set_current_setpoint(current)
+            self.set_voltage_limit(voltage_limit)
+
+        self._configure_priority(program, output=output, verify=verify)
+
+    def _configure_priority(
+        self, program: Callable[[], None], *, output: bool, verify: bool
+    ) -> None:
+        try:
+            program()
+            if verify or output:
                 self._driver.check_errors()
+            # Read after programming: a priority-mode change switches the output off.
+            was_on = output and self.get_output()
+        except BaseException as primary:
+            self._note_live_output(primary)
+            raise
+        if not output:
+            return
+        try:
+            self._driver.set_channel_enabled([self.channel], True)
+            self._driver.check_errors()
+        except BaseException as primary:
+            if was_on:
+                self._note_live_output(primary)
+            else:
+                self._switch_off_after_failed_enable(primary)
+            raise
+
+    def _note_live_output(self, primary: BaseException) -> None:
+        """Say on ``primary`` that the output is, or may be, ON; never switches it off."""
+        try:
+            if not self.get_output():
+                return
+            outcome = f"channel {self.channel} output is STILL ON"
+        except Exception:
+            outcome = f"channel {self.channel} output state is UNKNOWN and may still be ON"
+        self._attach_output_outcome(primary, outcome)
+
+    def _switch_off_after_failed_enable(self, primary: BaseException) -> None:
+        """Return an output this call tried to enable to OFF, without replacing ``primary``."""
+        try:
+            self._driver.set_channel_enabled([self.channel], False)
+            outcome = f"channel {self.channel} output verified OFF after the failed enable"
+        except Exception as cleanup_error:
+            outcome = (
+                f"channel {self.channel} output may still be ON: switching it off after the "
+                f"failed enable also failed: {type(cleanup_error).__name__}: {cleanup_error}"
+            )
+        self._attach_output_outcome(primary, outcome)
+
+    @staticmethod
+    def _attach_output_outcome(primary: BaseException, outcome: str) -> None:
+        if isinstance(primary, DriverError):
+            primary.message = f"{primary.message}; {outcome}"
+        if hasattr(primary, "add_note"):
+            primary.add_note(outcome)
 
     def set_smu_output_off_mode(self, mode: Literal["high_z", "low_z"]) -> None:
         self._require_smu()

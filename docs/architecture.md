@@ -51,7 +51,8 @@ client lock.
 - **Alias lock**: one reentrant lock per alias name, shared by every session that
   name ever refers to. It serializes connect, replace, disconnect and all SCPI
   operations on that alias, and may be held across instrument I/O. Never hold the
-  locks of two aliases at once.
+  locks of two aliases at once: `connect()` refuses it (`LPDS-STA-009`).
+  Disconnect and shutdown do not check, because refusing would leave outputs on.
 - **`_registry_lock`**: a leaf lock guarding the alias maps. Never take an alias
   lock or perform instrument I/O while holding it, so one slow or unreachable
   instrument cannot block another alias.
@@ -62,6 +63,11 @@ Only then is the old session shut down and closed, and the new one opened.
 
 A session is published under its alias only after it has opened and its identity
 was accepted.
+
+`connect()` holds the alias lock from before the open until reset, error clearing
+and discovery are done, and through the cleanup if one of them fails. No other
+thread can replace the session in between, so the reset and the cleanup only ever
+reach the session that `connect()` opened.
 
 ## Beyond the transport/session layer
 

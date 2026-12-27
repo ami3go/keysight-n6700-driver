@@ -247,10 +247,19 @@ def _refuse_scpi_error_identity(identity: Mapping[str, str]) -> None:
 
 
 class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
-    """Driver for N6700-family modular power systems."""
+    """Driver for N6700-family modular power systems.
 
-    def __init__(self, audit_log_path: str | Path | None = None) -> None:
-        super().__init__(_DRIVER_METADATA)
+    ``profile_dir`` is where named configuration profiles are saved and loaded
+    (default ``config/profiles``). A relative directory is resolved against the
+    working directory once, at construction.
+    """
+
+    def __init__(
+        self,
+        audit_log_path: str | Path | None = None,
+        profile_dir: str | Path | None = None,
+    ) -> None:
+        super().__init__(_DRIVER_METADATA, profile_dir=profile_dir)
         self._discovery: dict[str, _AliasDiscovery] = {}
         self._audit_log_path_explicitly_set = audit_log_path is not None
         self.audit_log_path = Path(audit_log_path) if audit_log_path else None
@@ -263,24 +272,23 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._apply_configuration()
 
     def _apply_configuration(self) -> None:
-        configuration = getattr(self, "_configuration", {})
-        settings = configuration.get("settings", {}) if isinstance(configuration, dict) else {}
-        safety = settings.get("safety", {}) if isinstance(settings, dict) else {}
-        timeouts = settings.get("timeouts", {}) if isinstance(settings, dict) else {}
-        logging_settings = settings.get("logging", {}) if isinstance(settings, dict) else {}
-        self._auto_shutdown_on_disconnect = bool(
-            safety.get("auto_shutdown_on_disconnect", self._auto_shutdown_on_disconnect)
+        """Recompute every configured setting from the configuration document.
+
+        A setting the document omits takes the packaged default, never the
+        value that happened to be in effect before.
+        """
+        settings = self._settings_with_defaults()
+        # The only value that can still be refused here, so check it before changing anything.
+        timeout_s = require_number(
+            "communication_timeout_s", settings["timeouts"]["communication_timeout_s"], minimum=1e-9
         )
-        self._strict_error_checking = bool(
-            safety.get("strict_error_checking", self._strict_error_checking)
-        )
-        timeout = timeouts.get("communication_timeout_s")
-        if timeout is not None:
-            self._default_timeout_s = require_number("communication_timeout_s", timeout, minimum=1e-9)
-        path = logging_settings.get("audit_log_path")
+        self._default_timeout_s = timeout_s
+        self._auto_shutdown_on_disconnect = bool(settings["safety"]["auto_shutdown_on_disconnect"])
+        self._strict_error_checking = bool(settings["safety"]["strict_error_checking"])
         if not self._audit_log_path_explicitly_set:
             # Configuration is the source of truth unless the constructor named a path;
             # a missing or empty value clears a previously configured path.
+            path = settings["logging"]["audit_log_path"]
             self.audit_log_path = Path(path) if path else None
 
     def _begin_digitize(self, channel: int, alias: str | None = None) -> None:
@@ -564,6 +572,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     ) -> dict[str, Any]:
         """Connect using ``visa``, ``usb``, ``ethernet``/``socket``, or ``simulated``.
 
+        Opening, reset, error clearing and discovery are one transaction: calls
+        on the same alias from other threads wait until it has finished. Other
+        aliases are not affected.
+
         Args:
             resource: VISA resource string, hostname, or IP address. Ignored
                 for ``connection_type="simulated"``.
@@ -617,35 +629,38 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             raise DriverArgumentValueError(f"unknown connect() options: {sorted(options)}")
         effective_timeout = timeout_s if timeout_s is not None else self._default_timeout_s
 
-        self._connect_session(
-            alias=key,
-            resource=str(resource or ""),
-            connection_type=connection_type,
-            replace=replace_existing,
-            probe=False,
-            timeout_s=effective_timeout,
-            port=port,
-            protocol_trace=protocol_trace,
-            protocol_trace_redactor=protocol_trace_redactor,
-            **simulation_options,
-        )
-        self._discovery[key] = _AliasDiscovery()
-        try:
-            if reset_on_connect:
+        # One transaction: the reset, discovery and failure cleanup below may only
+        # ever act on the session opened here, never on another thread's.
+        with self._connect_transaction(key, replace=replace_existing):
+            self._connect_session(
+                alias=key,
+                resource=str(resource or ""),
+                connection_type=connection_type,
+                replace=replace_existing,
+                probe=False,
+                timeout_s=effective_timeout,
+                port=port,
+                protocol_trace=protocol_trace,
+                protocol_trace_redactor=protocol_trace_redactor,
+                **simulation_options,
+            )
+            self._discovery[key] = _AliasDiscovery()
+            try:
+                if reset_on_connect:
+                    if clear_errors_on_connect:
+                        # An old error must not make the checked *RST look rejected.
+                        self.clear_device_errors(alias=key)
+                    self.reset_device(alias=key)
                 if clear_errors_on_connect:
-                    # An old error must not make the checked *RST look rejected.
                     self.clear_device_errors(alias=key)
-                self.reset_device(alias=key)
-            if clear_errors_on_connect:
-                self.clear_device_errors(alias=key)
-            if discover:
-                self.discover_modules(alias=key)
-            return self.get_connection_state(alias=key)
-        except BaseException:
-            with suppress(Exception):
-                self._disconnect_session(key, raise_on_error=False)
-            self._discovery.pop(key, None)
-            raise
+                if discover:
+                    self.discover_modules(alias=key)
+                return self.get_connection_state(alias=key)
+            except BaseException:
+                with suppress(Exception):
+                    self._disconnect_session(key, raise_on_error=False)
+                self._discovery.pop(key, None)
+                raise
 
     @capability(
         "connection.session.close",
