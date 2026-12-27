@@ -23,11 +23,14 @@ from keysight_n6700 import (
     DriverUnsupportedOperationError,
 )
 from keysight_n6700.channel import ElectronicLoadChannel
+from keysight_n6700.driver import _AliasFacade
 from keysight_n6700.module_capabilities import classify_module
 
 
 def _real_load_channel(driver, channel: int = 3) -> ElectronicLoadChannel:
-    return ElectronicLoadChannel(driver, channel, classify_module("N6791A"))
+    return ElectronicLoadChannel(
+        _AliasFacade(driver, "default"), channel, classify_module("N6791A")
+    )
 
 
 def test_priority_mode_roundtrip_uses_plain_func(driver) -> None:
