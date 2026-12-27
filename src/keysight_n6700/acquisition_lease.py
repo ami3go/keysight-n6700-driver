@@ -112,6 +112,7 @@ class AcquisitionCoordinator:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._owners: dict[str, AcquisitionOwner] = {}
+        self._closing: dict[str, set[threading.Thread]] = {}
 
     def owner(self, alias: str) -> AcquisitionOwner | None:
         with self._lock:
@@ -125,7 +126,29 @@ class AcquisitionCoordinator:
                     f"digitizer on {alias!r} is owned by channel {owner.channel} in another "
                     f"acquisition{owner.recovery_hint}"
                 )
+            if self._closing.get(alias):
+                raise DriverResourceBusyError(
+                    f"cannot start a digitizer capture: another thread is closing {alias!r}"
+                )
             self._owners[alias] = AcquisitionOwner.current(channel)
+
+    def announce_close(self, alias: str) -> bool:
+        """Refuse new captures until ``withdraw_close``; ``False`` if one is held already.
+
+        For a teardown that acts on the outputs before it holds the alias lock:
+        no later capture can then get that teardown refused. Any lease counts,
+        even an abandoned one, because another thread may still adopt it.
+        """
+        with self._lock:
+            if alias in self._owners:
+                return False
+            self._closing.setdefault(alias, set()).add(threading.current_thread())
+            return True
+
+    def withdraw_close(self, alias: str) -> None:
+        """End this thread's ``announce_close``, if any."""
+        with self._lock:
+            self._closing.get(alias, set()).discard(threading.current_thread())
 
     def adopt_abandoned(self, alias: str, channel: int | None = None) -> int | None:
         """Take over a lease whose owner thread has exited, in order to abort it.
