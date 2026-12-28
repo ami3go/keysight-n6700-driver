@@ -786,8 +786,6 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                     )
             except BaseException as exc:
                 failures.append((alias, exc))
-            finally:
-                self._discovery.pop(alias, None)
         if failures:
             raise DriverOperationUncertainError(
                 f"{len(failures)} session(s) did not disconnect cleanly",
