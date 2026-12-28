@@ -489,7 +489,8 @@ def test_teardown_refused_by_a_live_capture_sends_no_output_off(teardown: str) -
     assert isinstance(other.error, expected)
     assert _offs(transport) == []
     assert transport.instrument.channels[SOURCE].enabled is True
-    load.abort_digitize()
+    # The owner must still be able to resolve the channel after refusal.
+    drv.load(LOAD).abort_digitize()
     drv.disconnect()
 
 
