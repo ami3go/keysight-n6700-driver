@@ -495,6 +495,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         return TransportBuild(InstrumentedTransport(transport, tracer), tracer)
 
     def _on_disconnected(self, alias: str) -> None:
+        # Called under the alias lock, always and only once the alias is
+        # unpublished. A refused disconnect must keep the discovery: the owner of
+        # the capture that refused it needs a channel handle to fetch or abort.
         discovery = self._discovery.pop(alias, None)
         if discovery is not None:
             for previous_channel in discovery.channels.values():
@@ -754,12 +757,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             self._reconcile_terminal_transport_lease(key)
             self._recover_abandoned_digitize(key, "disconnect")
             self._digitize_leases.require_idle(key, "disconnect")
-            try:
-                self._disconnect_session(
-                    key, raise_on_error=True, early_off_failure=early_off_failure
-                )
-            finally:
-                self._discovery.pop(key, None)
+            self._disconnect_session(
+                key, raise_on_error=True, early_off_failure=early_off_failure
+            )
 
     def select(self, alias: str) -> str:
         key = self._key(alias)
@@ -786,8 +786,6 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                     )
             except BaseException as exc:
                 failures.append((alias, exc))
-            finally:
-                self._discovery.pop(alias, None)
         if failures:
             raise DriverOperationUncertainError(
                 f"{len(failures)} session(s) did not disconnect cleanly",
