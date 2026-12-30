@@ -3174,12 +3174,35 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         return self.capabilities.model == "SIM_LOAD"
 
     def input_on(self) -> None:
+        """Switch the input on; see :meth:`set_input`."""
         self.set_input(True)
 
     def input_off(self) -> None:
+        """Switch the input off; see :meth:`set_input`."""
         self.set_input(False)
 
     def set_input(self, enabled: bool) -> None:
+        """Switch the input on or off, then read it back (``OUTP?``, ``SIM:LOAD:INP?``).
+
+        Switching off sends the input-off first, with no error-queue read
+        before it, and does not wait for another thread's call on the alias.
+
+        Switching on first checks the SCPI error queue, whatever the strict
+        error checking says, and never enables over a queued error. If enabling
+        an OFF input fails, the input is switched off again (verified) and the
+        outcome is added to the error. An input that was already ON is never
+        switched off: the error says ``channel N output is STILL ON`` (or
+        ``UNKNOWN and may still be ON``).
+        """
+        self._require_verified_or_sim()
+        self._assert_discovery_valid()
+        if enabled:
+            self._configure_then_enable(lambda: None, enable=True, verify=True)
+        else:
+            self._set_enable_state_verified(False)
+
+    def _write_input(self, enabled: bool) -> None:
+        """Bare input switch, without readback; the driver's verified path wraps it."""
         self._require_verified_or_sim()
         if self._is_sim:
             self._write(f"SIM:LOAD:INP {format_bool(enabled)},{self._chan}")
@@ -3196,7 +3219,7 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         return self.get_input()
 
     def _set_enable_state(self, enabled: bool) -> None:
-        self.set_input(enabled)
+        self._write_input(enabled)
 
     def _set_enable_state_verified(self, enabled: bool) -> None:
         super()._set_enable_state_verified(enabled)
