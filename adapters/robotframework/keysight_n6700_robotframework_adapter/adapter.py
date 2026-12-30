@@ -1536,7 +1536,15 @@ class KeysightN6700Library:
 
     @keyword("Set N6700 Load Input")
     def set_n6700_load_input(self, channel: Any, enabled: Any, alias: str | None = None) -> bool:
-        """Enable or disable an electronic-load input."""
+        """Enable or disable an electronic-load input and verify its state.
+
+        Disabling sends the input-off before anything else and reads the SCPI
+        error queue only after it. Enabling first reads the error queue back
+        empty, whatever ``strict_errors`` says. If enabling an input that was
+        OFF fails, the keyword switches it off again and adds the outcome to
+        the error. An input that was already ON stays ON, and the error says
+        that it is still ON (or that its state is unknown).
+        """
         state = _as_bool(enabled, name="enabled")
         self._driver.load(_as_channel(channel), alias=alias).set_input(state)
         self._post_write(alias)
@@ -1544,12 +1552,12 @@ class KeysightN6700Library:
 
     @keyword("Turn On N6700 Load Input")
     def turn_on_n6700_load_input(self, channel: Any, alias: str | None = None) -> None:
-        """Enable an electronic-load input."""
+        """Enable an electronic-load input; see ``Set N6700 Load Input``."""
         self.set_n6700_load_input(channel, True, alias)
 
     @keyword("Turn Off N6700 Load Input")
     def turn_off_n6700_load_input(self, channel: Any, alias: str | None = None) -> None:
-        """Disable an electronic-load input."""
+        """Disable an electronic-load input; see ``Set N6700 Load Input``."""
         self.set_n6700_load_input(channel, False, alias)
 
     @keyword("Get N6700 Load Input State")

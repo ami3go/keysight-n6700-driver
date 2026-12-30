@@ -22,6 +22,16 @@
   `input_on=True`. Their errors call the load input "output", as the instrument
   does. Switch a load that is still ON off yourself, for example in the test
   teardown.
+- A load channel's `input_on()`, `input_off()` and `set_input()` switch the
+  input through the same verified path (`*OPC?` and `OUTP?`, or `SIM:LOAD:INP?`
+  for `SIM_LOAD`); a readback that does not match raises
+  `DriverOperationUncertainError` (`LPDS-STA-020`). Switching on first reads the
+  error queue back empty and follows the rules above: an OFF input that fails to
+  switch on is switched off again, an input that was already ON stays ON and the
+  error says so. Switching off sends the input-off before anything else, never
+  reads the error queue before it, and does not wait for another thread's call
+  on the alias: it goes out at once and is repeated and verified once the alias
+  is free.
 - Changing a source range while the output is ON may cause a temporary output
   dropout, so every typed source method that takes a range
   (`set_voltage_range`, `set_current_range`, and the `voltage_range=` /

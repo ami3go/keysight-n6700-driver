@@ -45,6 +45,12 @@ Configure One Channel
   load input that was already ON stays ON when the keyword fails, with the same
   `STILL ON` / `UNKNOWN` text in the error. It has no `off_on_error` argument, so
   switch the input off in the test teardown.
+- `Set N6700 Load Input`, `Turn On N6700 Load Input` and `Turn Off N6700 Load
+  Input` verify the input state after switching it, and fail if it does not
+  match. Switching on follows the same rules as `Configure N6700 Load CC` with
+  `input_on=True`, including the error-queue check whatever `strict_errors`
+  says. Switching off sends the input-off before anything else; `strict_errors`
+  only decides whether the keyword also reads the error queue afterwards.
 - The adapter has no device logic: every keyword is a thin translation of a
   `keysight_n6700.N6700` public method — see
   [`adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py`](../adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py)

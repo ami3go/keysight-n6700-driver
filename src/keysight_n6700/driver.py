@@ -2233,7 +2233,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         if real_channels:
             self._set_outputs_verified(real_channels, enabled, alias=key, operation="set_load_inputs")
         for channel_number in sim_channels:
-            self.load(channel_number, alias=key).set_input(enabled)
+            # Reads SIM:LOAD:INP? back, as OUTP? is read back for the others.
+            self.load(channel_number, alias=key)._set_enable_state_verified(enabled)
 
     def set_channel_enabled(
         self, channels: Sequence[int], enabled: bool, alias: str | None = None
@@ -2253,7 +2254,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         if regular:
             self._set_outputs_verified(regular, enabled, alias=key, operation="set_channel_enabled")
         for channel_number in simulated_loads:
-            self.load(channel_number, alias=key).set_input(enabled)
+            # Bare: ElectronicLoadChannel._set_enable_state_verified() reads it back.
+            self.load(channel_number, alias=key)._write_input(enabled)
 
     @capability("source.output.enable", category="source", risk_level="high", mutating=True, may_energize_or_sink_power=True)
     def enable_output(self, channel: int, alias: str | None = None) -> None:
