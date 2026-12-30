@@ -489,6 +489,68 @@ class BaseChannel:
     def _set_enable_state(self, enabled: bool) -> None:
         raise DriverUnsupportedOperationError("generic channel has no enable command")
 
+    def _set_enable_state_verified(self, enabled: bool) -> None:
+        """Switch the output or load input and raise unless it reads back as requested."""
+        self._driver.set_channel_enabled([self.channel], enabled)
+
+    def _configure_then_enable(
+        self, program: Callable[[], None], *, enable: bool, verify: bool
+    ) -> None:
+        """Run ``program``, check the error queue, then enable the output or load input.
+
+        ``verify=False`` skips the check only when ``enable`` is false. A failure
+        never switches off an output that was already ON; the error reports it.
+        """
+        try:
+            program()
+            if verify or enable:
+                self._driver.check_errors()
+            # Read after programming: a priority-mode change switches the output off.
+            was_on = enable and self._get_enable_state() is not False
+        except BaseException as primary:
+            self._note_live_output(primary)
+            raise
+        if not enable:
+            return
+        try:
+            self._set_enable_state_verified(True)
+            self._driver.check_errors()
+        except BaseException as primary:
+            if was_on:
+                self._note_live_output(primary)
+            else:
+                self._switch_off_after_failed_enable(primary)
+            raise
+
+    def _note_live_output(self, primary: BaseException) -> None:
+        """Say on ``primary`` that the output is, or may be, ON; never switches it off."""
+        try:
+            if self._get_enable_state() is False:
+                return
+            outcome = f"channel {self.channel} output is STILL ON"
+        except Exception:
+            outcome = f"channel {self.channel} output state is UNKNOWN and may still be ON"
+        self._attach_output_outcome(primary, outcome)
+
+    def _switch_off_after_failed_enable(self, primary: BaseException) -> None:
+        """Return an output this call tried to enable to OFF, without replacing ``primary``."""
+        try:
+            self._set_enable_state_verified(False)
+            outcome = f"channel {self.channel} output verified OFF after the failed enable"
+        except Exception as cleanup_error:
+            outcome = (
+                f"channel {self.channel} output may still be ON: switching it off after the "
+                f"failed enable also failed: {type(cleanup_error).__name__}: {cleanup_error}"
+            )
+        self._attach_output_outcome(primary, outcome)
+
+    @staticmethod
+    def _attach_output_outcome(primary: BaseException, outcome: str) -> None:
+        if isinstance(primary, DriverError):
+            primary.message = f"{primary.message}; {outcome}"
+        if hasattr(primary, "add_note"):
+            primary.add_note(outcome)
+
     def get_protection_status(self) -> ProtectionStatus:
         return ProtectionStatus(
             channel=self.channel,
@@ -2980,7 +3042,7 @@ class SMUChannel(PowerSupplyChannel):
             if voltage_limit is not None:
                 self.set_ovp(voltage_limit)
 
-        self._configure_priority(program, output=output, verify=verify)
+        self._configure_then_enable(program, enable=output, verify=verify)
 
     def configure_current_priority(
         self,
@@ -3000,60 +3062,7 @@ class SMUChannel(PowerSupplyChannel):
             self.set_current_setpoint(current)
             self.set_voltage_limit(voltage_limit)
 
-        self._configure_priority(program, output=output, verify=verify)
-
-    def _configure_priority(
-        self, program: Callable[[], None], *, output: bool, verify: bool
-    ) -> None:
-        try:
-            program()
-            if verify or output:
-                self._driver.check_errors()
-            # Read after programming: a priority-mode change switches the output off.
-            was_on = output and self.get_output()
-        except BaseException as primary:
-            self._note_live_output(primary)
-            raise
-        if not output:
-            return
-        try:
-            self._driver.set_channel_enabled([self.channel], True)
-            self._driver.check_errors()
-        except BaseException as primary:
-            if was_on:
-                self._note_live_output(primary)
-            else:
-                self._switch_off_after_failed_enable(primary)
-            raise
-
-    def _note_live_output(self, primary: BaseException) -> None:
-        """Say on ``primary`` that the output is, or may be, ON; never switches it off."""
-        try:
-            if not self.get_output():
-                return
-            outcome = f"channel {self.channel} output is STILL ON"
-        except Exception:
-            outcome = f"channel {self.channel} output state is UNKNOWN and may still be ON"
-        self._attach_output_outcome(primary, outcome)
-
-    def _switch_off_after_failed_enable(self, primary: BaseException) -> None:
-        """Return an output this call tried to enable to OFF, without replacing ``primary``."""
-        try:
-            self._driver.set_channel_enabled([self.channel], False)
-            outcome = f"channel {self.channel} output verified OFF after the failed enable"
-        except Exception as cleanup_error:
-            outcome = (
-                f"channel {self.channel} output may still be ON: switching it off after the "
-                f"failed enable also failed: {type(cleanup_error).__name__}: {cleanup_error}"
-            )
-        self._attach_output_outcome(primary, outcome)
-
-    @staticmethod
-    def _attach_output_outcome(primary: BaseException, outcome: str) -> None:
-        if isinstance(primary, DriverError):
-            primary.message = f"{primary.message}; {outcome}"
-        if hasattr(primary, "add_note"):
-            primary.add_note(outcome)
+        self._configure_then_enable(program, enable=output, verify=verify)
 
     def set_smu_output_off_mode(self, mode: Literal["high_z", "low_z"]) -> None:
         self._require_smu()
@@ -3189,6 +3198,15 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
     def _set_enable_state(self, enabled: bool) -> None:
         self.set_input(enabled)
 
+    def _set_enable_state_verified(self, enabled: bool) -> None:
+        super()._set_enable_state_verified(enabled)
+        # The driver reads back only OUTP, not the simulated load's own input command.
+        if self._is_sim and self.get_input() is not enabled:
+            raise DriverOperationUncertainError(
+                f"channel {self.channel} load input did not switch {format_bool(enabled)}",
+                code="LPDS-STA-020",
+            )
+
     def set_load_mode(self, mode: Literal["cc", "cv", "cr", "cp"]) -> None:
         """Select the load's priority mode.
 
@@ -3321,18 +3339,23 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverUnsupportedOperationError("voltage-on level is not modeled by SIM_LOAD")
         return self._query_float(f"VOLT:INH:VON? {self._chan}")
 
-    def _enable_after_verified_configuration(self, input_on: bool, verify: bool) -> None:
-        if verify:
-            self._driver.check_errors()
-        if input_on:
-            self.input_on()
-            if verify:
-                self._driver.check_errors()
-
     def configure_cc(self, current: float, *, input_on: bool = False, verify: bool = True) -> None:
-        self.set_load_mode("cc")
-        self.set_load_current(current)
-        self._enable_after_verified_configuration(input_on, verify)
+        """Select constant-current mode and program it.
+
+        With ``input_on=True`` the input is enabled last, only after the SCPI
+        error queue has been read back empty, and its state is verified.
+        ``verify=False`` skips the error-queue check only when ``input_on`` is
+        false: a call that enables the input always checks.
+
+        A failed setting raises and never switches the input on. An input that
+        was already ON is not switched off, and the error says so.
+        """
+
+        def program() -> None:
+            self.set_load_mode("cc")
+            self.set_load_current(current)
+
+        self._configure_then_enable(program, enable=input_on, verify=verify)
 
     def configure_cv(
         self,
@@ -3342,23 +3365,44 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         input_on: bool = False,
         verify: bool = True,
     ) -> None:
-        self.set_load_mode("cv")
-        self.set_load_voltage(voltage)
-        if current_limit is not None:
-            self.set_load_current_limit(current_limit)
-        self._enable_after_verified_configuration(input_on, verify)
+        """Select constant-voltage mode and program it.
+
+        ``input_on`` and ``verify`` work as in :meth:`configure_cc`.
+        """
+
+        def program() -> None:
+            self.set_load_mode("cv")
+            self.set_load_voltage(voltage)
+            if current_limit is not None:
+                self.set_load_current_limit(current_limit)
+
+        self._configure_then_enable(program, enable=input_on, verify=verify)
 
     def configure_cr(
         self, resistance: float, *, input_on: bool = False, verify: bool = True
     ) -> None:
-        self.set_load_mode("cr")
-        self.set_load_resistance(resistance)
-        self._enable_after_verified_configuration(input_on, verify)
+        """Select constant-resistance mode and program it.
+
+        ``input_on`` and ``verify`` work as in :meth:`configure_cc`.
+        """
+
+        def program() -> None:
+            self.set_load_mode("cr")
+            self.set_load_resistance(resistance)
+
+        self._configure_then_enable(program, enable=input_on, verify=verify)
 
     def configure_cp(self, power: float, *, input_on: bool = False, verify: bool = True) -> None:
-        self.set_load_mode("cp")
-        self.set_load_power(power)
-        self._enable_after_verified_configuration(input_on, verify)
+        """Select constant-power mode and program it.
+
+        ``input_on`` and ``verify`` work as in :meth:`configure_cc`.
+        """
+
+        def program() -> None:
+            self.set_load_mode("cp")
+            self.set_load_power(power)
+
+        self._configure_then_enable(program, enable=input_on, verify=verify)
 
     # -- Digitized/buffered measurement (SENS:SWEep + TRIG:ACQuire + FETC:ARRay) --
     #

@@ -40,6 +40,11 @@ Configure One Channel
   ```robotframework
   Configure N6700 Power Supply Channel    1    12V    1A    output=True    ovp=15V    off_on_error=True
   ```
+- `Configure N6700 Load CC` with `input_on=True` also enables the load input only
+  after the error queue is read back empty, whatever `strict_errors` says. A
+  load input that was already ON stays ON when the keyword fails, with the same
+  `STILL ON` / `UNKNOWN` text in the error. It has no `off_on_error` argument, so
+  switch the input off in the test teardown.
 - The adapter has no device logic: every keyword is a thin translation of a
   `keysight_n6700.N6700` public method — see
   [`adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py`](../adapters/robotframework/keysight_n6700_robotframework_adapter/adapter.py)

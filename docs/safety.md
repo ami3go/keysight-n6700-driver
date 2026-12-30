@@ -17,6 +17,11 @@
   failed setting never switches the output on. If the output was already ON it
   stays ON and the error says so; if enabling an OFF output fails, the driver
   attempts output-off and adds the outcome to the error.
+- The electronic-load methods `configure_load_cc`, `configure_load_cv`,
+  `configure_load_cr` and `configure_load_cp` follow the same rules with
+  `input_on=True`. Their errors call the load input "output", as the instrument
+  does. Switch a load that is still ON off yourself, for example in the test
+  teardown.
 - Changing a source range while the output is ON may cause a temporary output
   dropout, so every typed source method that takes a range
   (`set_voltage_range`, `set_current_range`, and the `voltage_range=` /

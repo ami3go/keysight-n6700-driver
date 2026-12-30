@@ -1559,7 +1559,13 @@ class KeysightN6700Library:
 
     @keyword("Configure N6700 Load CC")
     def configure_n6700_load_cc(self, channel: Any, current: Any, input_on: Any = False, alias: str | None = None) -> dict[str, Any]:
-        """Configure constant-current load mode; input defaults off."""
+        """Configure constant-current load mode; input defaults off.
+
+        With ``input_on=True`` the input is enabled only after the SCPI error
+        queue is read back empty, whatever ``strict_errors`` says, and its state
+        is verified. If the keyword fails while the input is already ON, the
+        input stays ON and the error says so.
+        """
         ch_num = _as_channel(channel)
         current_a = _as_float(current, name="current")
         enabled = _as_bool(input_on, name="input_on")
