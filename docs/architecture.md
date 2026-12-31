@@ -11,6 +11,7 @@ src/keysight_n6700/
     channel_base.py     BaseChannel, profile codec, checked enable
     source_channel.py   PowerSupplyChannel, SMUChannel
     load_channel.py     ElectronicLoadChannel, load profiles
+    load_digitizer.py   its digitizer (buffered measurements)
   module_capabilities.py   module-family classification
   capability_model.py      LPDS-013 capability discovery (@capability decorator)
   configuration.py         LPDS-014 configuration model

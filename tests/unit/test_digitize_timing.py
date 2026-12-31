@@ -34,8 +34,8 @@ class FakeClock:
 
 def _clock(monkeypatch) -> FakeClock:
     clock = FakeClock()
-    monkeypatch.setattr("keysight_n6700.load_channel.monotonic", clock.monotonic)
-    monkeypatch.setattr("keysight_n6700.load_channel.sleep", clock.sleep)
+    monkeypatch.setattr("keysight_n6700.load_digitizer.monotonic", clock.monotonic)
+    monkeypatch.setattr("keysight_n6700.load_digitizer.sleep", clock.sleep)
     return clock
 
 
