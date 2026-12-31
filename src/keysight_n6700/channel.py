@@ -3264,12 +3264,24 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         with self._profile_lock:
             if reset:
                 self._profile_trigger_source = "bus"
+                # No capture is held here: the lease refuses *RST and *TST?.
+                self._forget_digitize_configuration()
+                self._digitize_previous_sense = None
+                self._digitize_previous_format = None
             if self._profile_config is None:
                 return
             self._profile_generation += 1
             self._profile_config = None
             self._profile_state = "unknown"
             self._profile_triggered_at = None
+
+    def _forget_digitize_configuration(self) -> None:
+        """The sweep settings are about to change or have changed: arming needs a new configure."""
+        self._digitize_function = None
+        self._digitize_interval_s = None
+        self._digitize_offset_points = None
+        self._digitize_timing = None
+        self._acquisition.forget()
 
     @property
     def digitize_status(self) -> AcquisitionSnapshot:
@@ -4717,7 +4729,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         where the module measures both simultaneously). Not allowed while a
         capture is configured or in flight, and not while any capture on this
         mainframe is held (completed but not yet fetched or aborted): it is
-        not known whether a sweep change keeps that buffer (#102).
+        not known whether a sweep change keeps that buffer (#102). Afterwards
+        the digitizer must be configured again before it can be armed, and an
+        already fetched capture cannot be fetched again.
         """
         self._require_digitizing()
         self._acquisition.require(
@@ -4735,6 +4749,8 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             points=1024,
             offset_points=0,
         )
+        # Before the writes: a restore that fails half-way changes the sweep too.
+        self._forget_digitize_configuration()
         actual = self._write_sense_state(target)
         self._driver.check_errors()
         # The instrument may round TINT to its active resolution (RES20/RES40).

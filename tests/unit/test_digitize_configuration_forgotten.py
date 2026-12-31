@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from keysight_n6700 import DriverError, DriverPreconditionError, N6700
+from keysight_n6700 import N6700, DriverError, DriverPreconditionError
 from keysight_n6700.acquisition import AcquisitionState
 
 LOAD = 1

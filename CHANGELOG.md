@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+The digitizer can no longer be re-armed on settings the instrument has lost (#135). After a fetch, `restore_measurement_defaults()`, `reset()` and `self_test()` changed the sweep but kept the cached timing, so the next capture could be returned with the wrong time base. **Behavior change:** after any of them `arm_digitize()`, `configure_digitize_trigger()` and a repeated fetch are refused until `configure_digitize()` has run again. After a reset, `abort_digitize()` no longer writes the sweep settings from before the capture back.
+
 Simulator: `*TST?` now resets the instrument as `*RST` does, and the sweep defaults to 1024 points instead of 1, both as documented in the Programmer's Reference (#139).
 
 An emergency output-off no longer waits for a LIST/ARB configuration (#133). The source and load profile configurations and `configure_digitize_verified()` held the core client lock for all their commands, so `shutdown_all()` or an `OUTP OFF` from another thread went out only after the last one, although `docs/architecture.md` promises that it goes out between two commands. They now hold only the alias lock, which still keeps the commands of two typed calls apart.
