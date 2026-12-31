@@ -12,6 +12,7 @@ from keysight_n6700 import N6700
 from keysight_n6700.channel import ElectronicLoadChannel
 from keysight_n6700.exceptions import (
     DriverConnectionError,
+    DriverOperationUncertainError,
     DriverPreconditionError,
     DriverResourceBusyError,
     DriverResourceConflictError,
@@ -50,7 +51,11 @@ def test_faulted_disconnection_without_intermediate_query(driver: N6700) -> None
     channel = _load(driver)
     channel.configure_digitize("voltage", points=10, interval_s=20.48e-6)
     driver._session(None).transport.invalidate()
-    driver.disconnect()
+    # The lease does not stop the disconnect; it reports the unknown output state (#132).
+    with pytest.raises(DriverOperationUncertainError) as caught:
+        driver.disconnect()
+    assert caught.value.code == "LPDS-SAF-010"
+    assert driver.list_connected_aliases() == []
     assert driver._digitize_leases.owner("default") is None
 
 
