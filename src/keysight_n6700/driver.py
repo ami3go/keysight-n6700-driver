@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -131,9 +132,83 @@ _DRIVER_METADATA = DriverMetadata(
 )
 
 
+_GROUP_ENTRY = re.compile(r'"([^"]*)"')
+
+ChannelGroups = tuple[tuple[int, ...], ...]
+
+
+def _parse_group_catalog(response: str) -> ChannelGroups | None:
+    """Parse ``SYST:GRO:CAT?``; ``None`` unless it is a clean list of disjoint channel sets.
+
+    The N6705 Programmer's Reference documents one quoted entry per group,
+    ungrouped channels as one-channel entries: ``"1","2","3","4"`` with
+    nothing grouped, ``"1,2","3,4"`` with 1+2 and 3+4 grouped.
+    """
+    text = response.strip()
+    entries = _GROUP_ENTRY.findall(text)
+    if not entries or _GROUP_ENTRY.sub("", text).replace(",", "").strip():
+        return None
+    groups: list[tuple[int, ...]] = []
+    seen: set[int] = set()
+    for entry in entries:
+        try:
+            group = tuple(sorted(int(item) for item in entry.split(",")))
+        except ValueError:
+            return None
+        if any(not 1 <= channel <= 4 for channel in group) or len(set(group)) != len(group):
+            return None
+        if seen & set(group):
+            return None
+        seen.update(group)
+        groups.append(group)
+    return tuple(sorted(groups))
+
+
+def _group_map(count: int, groups: ChannelGroups | None) -> dict[int, tuple[int, ...]]:
+    """Each addressable output (a group's lowest channel) and the channels it drives.
+
+    Never drops a channel: every channel ``1..count`` that the catalog does
+    not mention counts as its own output, and every group the catalog names
+    counts even if ``SYST:CHAN:COUN?`` is smaller. Without a catalog this is
+    the old ``1..count``.
+    """
+    result: dict[int, tuple[int, ...]] = {}
+    covered: set[int] = set()
+    for group in groups or ():
+        result[group[0]] = group
+        covered.update(group)
+    for channel in range(1, count + 1):
+        if channel not in covered:
+            result[channel] = (channel,)
+    return dict(sorted(result.items()))
+
+
+def _output_chanlist(masters: Sequence[int]) -> str:
+    """``(@1)``/``(@1:N)`` as before for ``1..N``; an explicit list otherwise."""
+    if not masters:
+        return ""
+    if len(masters) == 1 and masters[0] == 1:
+        return "(@1)"
+    if list(masters) == list(range(1, len(masters) + 1)):
+        return f"(@1:{len(masters)})"
+    return "(@" + ",".join(str(channel) for channel in masters) + ")"
+
+
+@dataclass(frozen=True)
+class _OutputSet:
+    """What the safety shutdown addresses: group masters, and members by their master."""
+
+    masters: tuple[int, ...] = ()
+    members: Mapping[int, int] = field(default_factory=dict)
+    chanlist: str = ""
+
+
 @dataclass
 class _AliasDiscovery:
     channel_count: int = 0
+    # SYST:GRO:CAT? once per session: a group change only takes effect after
+    # a reboot, which ends the session. ``None`` until read.
+    groups: ChannelGroups | None = None
     capabilities: dict[int, ChannelCapabilities] = field(default_factory=dict)
     channels: dict[int, BaseChannel] = field(default_factory=dict)
 
@@ -218,6 +293,9 @@ class _AliasFacade:
     def _channel_supports_digitizing(self, channel: int) -> bool:
         caps = self._driver._discovery.get(self._alias, _AliasDiscovery()).capabilities.get(channel)
         return bool(caps and caps.supports_digitizing)
+
+    def _addressable_channels(self, count: int) -> list[int]:
+        return self._driver._addressable_channels(count, alias=self._alias)
 
 
 def _connection_info_dict(info: ConnectionInfo) -> dict[str, Any]:
@@ -557,6 +635,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 models=options.pop("models", None),
                 mainframe_model=options.pop("mainframe_model", "N6705C"),
                 sequence_step_base=options.pop("sequence_step_base", 0),
+                channel_groups=options.pop("channel_groups", None),
+                grouped_channel_count=options.pop("grouped_channel_count", "physical"),
             )
         elif connection_type in {"visa", "usb"}:
             if not resource:
@@ -722,44 +802,92 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             self._digitize_leases.withdraw_close(key)
 
     @staticmethod
-    def _write_all_outputs_off(session: ScpiSession, timeout_s: float | None) -> tuple[int, str]:
-        """Send ``OUTP OFF`` for every channel; return their count and channel list."""
+    def _read_group_catalog(session: ScpiSession, timeout_s: float | None) -> ChannelGroups | None:
+        """``SYST:GRO:CAT?`` for the safety shutdown; ``None`` if it cannot be read.
+
+        The query is not documented for N678xA SMUs. If it fails or the reply
+        is not a clean catalog, the caller falls back to the old ``1..count``
+        rather than skip the shutdown.
+        """
+        try:
+            response = session.client.query("SYST:GRO:CAT?", timeout_s=timeout_s)
+        except Exception as exc:
+            _log.warning("SYST:GRO:CAT? failed during shutdown; using 1..count: %s", exc)
+            return None
+        groups = _parse_group_catalog(response)
+        if groups is None:
+            _log.warning("unreadable SYST:GRO:CAT? reply %r; using 1..count", response)
+        return groups
+
+    @classmethod
+    def _write_all_outputs_off(cls, session: ScpiSession, timeout_s: float | None) -> _OutputSet:
+        """Send ``OUTP OFF`` to every addressable output (each group's lowest channel).
+
+        The channel set comes from ``SYST:GRO:CAT?`` joined with
+        ``1..SYST:CHAN:COUN?``, see :func:`_group_map`. Group members are not
+        addressed here: the instrument refuses that (+312).
+        """
         count = parse_int(session.client.query("SYST:CHAN:COUN?", timeout_s=timeout_s))
-        if count < 1:
-            return 0, ""
-        chanlist = "(@1)" if count == 1 else f"(@1:{count})"
+        groups = cls._read_group_catalog(session, timeout_s)
+        mapping = _group_map(count, groups)
+        masters = tuple(mapping)
+        if not masters:
+            return _OutputSet()
+        members = {member: master for master, group in mapping.items() for member in group[1:]}
+        chanlist = _output_chanlist(masters)
         session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout_s)
-        return count, chanlist
+        return _OutputSet(masters, members, chanlist)
 
     def _shutdown_session(self, alias: str, session: ScpiSession) -> ShutdownResult:
-        """Guard-free and state-machine-free shutdown for emergency/lifecycle use."""
+        """Guard-free and state-machine-free shutdown for emergency/lifecycle use.
+
+        Every physical channel is reported. A group member is reported with
+        its group master's readback: the instrument documents a group as one
+        output addressed through its lowest channel and refuses ``OUTP?`` to
+        the other members.
+        """
         entry = self._aliases.get(alias)
         timeout = entry.io_timeout_s if entry is not None else None
         with translated(operation="shutdown"):
-            count, chanlist = self._write_all_outputs_off(session, timeout)
-            if count < 1:
+            outputs = self._write_all_outputs_off(session, timeout)
+            if not outputs.masters:
                 return ShutdownResult()
+            # The manuals do not say whether SYST:GRO:CAT? reports a group that
+            # is defined but not yet in effect (that takes a reboot). Such a
+            # "member" still is an independent output, so switch each member off
+            # on its own as well. On a group in effect the instrument refuses it
+            # with +312 and changes nothing; the master is already off.
+            for member in sorted(outputs.members):
+                session.client.write(f"OUTP OFF,(@{member})", timeout_s=timeout)
             session.client.query("*OPC?", timeout_s=timeout)
-            response = session.client.query(f"OUTP? {chanlist}", timeout_s=timeout)
+            response = session.client.query(f"OUTP? {outputs.chanlist}", timeout_s=timeout)
             raw_states = parse_csv(response)
-            if len(raw_states) != count:
+            if len(raw_states) != len(outputs.masters):
                 raise DriverOperationUncertainError(
-                    f"OUTP? returned {len(raw_states)} states for {count} channels",
+                    f"OUTP? returned {len(raw_states)} states for {len(outputs.masters)} channels",
                     code="LPDS-SAF-011",
                     recovery_action=OPERATOR_ACTION_REQUIRED,
                 )
-            states = [parse_bool(item) for item in raw_states]
-        return ShutdownResult(
-            tuple(
-                ShutdownChannelResult(
-                    channel=index,
-                    attempted=True,
-                    success=not state,
-                    error="output still ON after OUTP OFF" if state else None,
-                )
-                for index, state in enumerate(states, start=1)
+            states = dict(
+                zip(outputs.masters, (parse_bool(item) for item in raw_states), strict=True)
             )
-        )
+        results: list[ShutdownChannelResult] = []
+        for channel in sorted((*outputs.masters, *outputs.members)):
+            master = outputs.members.get(channel, channel)
+            still_on = states[master]
+            error: str | None = None
+            if still_on:
+                error = (
+                    "output still ON after OUTP OFF"
+                    if master == channel
+                    else f"group master channel {master} still ON after OUTP OFF"
+                )
+            results.append(
+                ShutdownChannelResult(
+                    channel=channel, attempted=True, success=not still_on, error=error
+                )
+            )
+        return ShutdownResult(tuple(results))
 
     def _apply_safe_state(self, alias: str, session: ScpiSession, *, reason: str) -> None:
         if not self._auto_shutdown_on_disconnect:
@@ -847,6 +975,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             models: simulator-only channel-to-module mapping.
             mainframe_model: simulator-only mainframe identity (default ``N6705C``).
             sequence_step_base: simulator-only ARB sequence convention, 0 or 1.
+            channel_groups: simulator-only paralleled groups in effect at
+                power-on, e.g. ``[(1, 2), (3, 4)]``.
+            grouped_channel_count: simulator-only; whether ``SYST:CHAN:COUN?``
+                counts ``"physical"`` channels (default) or ``"groups"``.
 
         Returns:
             The connection-state dict, see :meth:`get_connection_state`.
@@ -869,12 +1001,19 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         protocol_trace_redactor = options.pop("protocol_trace_redactor", None)
         simulation_options = {
             name: options.pop(name)
-            for name in ("models", "mainframe_model", "sequence_step_base")
+            for name in (
+                "models",
+                "mainframe_model",
+                "sequence_step_base",
+                "channel_groups",
+                "grouped_channel_count",
+            )
             if name in options
         }
         if simulation_options and connection_type not in {"sim", "simulation", "simulated"}:
             raise DriverArgumentValueError(
-                "models, mainframe_model, and sequence_step_base are simulator-only options"
+                "models, mainframe_model, sequence_step_base, channel_groups, and "
+                "grouped_channel_count are simulator-only options"
             )
         if options:
             raise DriverArgumentValueError(f"unknown connect() options: {sorted(options)}")
@@ -1391,12 +1530,84 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             )
         return discovery.channel_count
 
+    def channel_groups(self, alias: str | None = None) -> dict[int, tuple[int, ...]]:
+        """Map each addressable output to the physical channels it drives.
+
+        Read from ``SYST:GRO:CAT?`` once per session. A paralleled group
+        (``SYST:GRO:DEF``) is addressed through its lowest channel, the master;
+        the other channels in it are members and are not addressable. Without
+        groups every channel maps to itself: ``{1: (1,), 2: (2,), ...}``. If the
+        catalog cannot be read (it is not documented for N678xA SMUs) the
+        mainframe is treated as ungrouped and a warning is logged.
+        """
+        key = self._resolve_alias(alias)
+        discovery = self._discovery.setdefault(key, _AliasDiscovery())
+        count = self.channel_count(alias=key)
+        if discovery.groups is None:
+            discovery.groups = self._query_group_catalog(key)
+        return _group_map(count, discovery.groups)
+
+    def _query_group_catalog(self, key: str) -> ChannelGroups:
+        try:
+            response = self._query("SYST:GRO:CAT?", alias=key, operation="channel_groups")
+        except DriverError as exc:
+            _log.warning("SYST:GRO:CAT? failed on %r; treating it as ungrouped: %s", key, exc)
+            return ()
+        groups = _parse_group_catalog(response)
+        if groups is None:
+            _log.warning(
+                "unreadable SYST:GRO:CAT? reply %r on %r; treating it as ungrouped", response, key
+            )
+            return ()
+        return groups
+
+    def _addressable_channels(self, count: int, alias: str | None = None) -> list[int]:
+        """The addressable channels for ``count``, from the groups discovery has read.
+
+        Sends nothing: before discovery read the catalog this is ``1..count``.
+        """
+        key = self._resolve_alias(alias)
+        groups = self._discovery.get(key, _AliasDiscovery()).groups
+        return list(_group_map(count, groups))
+
     def _validate_channel(self, channel: int, alias: str | None = None) -> None:
-        require_channel(channel, self.channel_count(alias=alias))
+        key = self._resolve_alias(alias)
+        count = self.channel_count(alias=key)
+        discovery = self._discovery.setdefault(key, _AliasDiscovery())
+        if discovery.groups is None:
+            try:
+                require_channel(channel, count)
+                return
+            except DriverArgumentValueError:
+                # SYST:CHAN:COUN? may count groups, not channels: with 1+2 and
+                # 3+4 grouped, channel 3 is valid although the count is 2.
+                if not 1 <= channel <= 4:
+                    raise
+        if isinstance(channel, bool) or not isinstance(channel, int) or not 1 <= channel <= 4:
+            require_channel(channel, count)  # raises the same error as before
+        mapping = self.channel_groups(alias=key)
+        if channel in mapping:
+            return
+        for master, group in mapping.items():
+            if channel in group:
+                raise DriverArgumentValueError(
+                    f"channel {channel} is paralleled in a group addressed as channel {master}; "
+                    f"use channel {master}",
+                    code="LPDS-ARG-001",
+                )
+        # Neither addressable nor grouped: above the count, the same error as before.
+        require_channel(channel, count)
+        raise DriverArgumentValueError(
+            f"invalid channel {channel}; addressable channels are {list(mapping)}",
+            code="LPDS-ARG-001",
+        )
 
     @capability("channel.selection.list", category="channel", risk_level="none")
     def list_channels(self, alias: str | None = None) -> list[int]:
-        return list(range(1, self.channel_count(alias=alias) + 1))
+        # The addressable channels: 1..N without groups, else each group's
+        # lowest channel. (A docstring here would change the generated AI
+        # contract description; see channel_groups() for the details.)
+        return list(self.channel_groups(alias=alias))
 
     def validate_channel(self, channel: int, alias: str | None = None) -> bool:
         try:
@@ -1448,10 +1659,11 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             discovery.capabilities.clear()
             identity = self.idn(alias=key, refresh=True)
             count = self.channel_count(alias=key)
+            addressable = list(self.channel_groups(alias=key))
             facade = _AliasFacade(self, key)
             new_capabilities: dict[int, ChannelCapabilities] = {}
             new_channels: dict[int, BaseChannel] = {}
-            for ch in range(1, count + 1):
+            for ch in addressable:
                 model = self.channel_model(ch, alias=key)
                 options = self.channel_options(ch, alias=key)
                 caps = classify_module(

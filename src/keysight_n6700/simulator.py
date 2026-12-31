@@ -7,7 +7,7 @@ import logging
 import math
 import re
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -31,6 +31,12 @@ _log = logging.getLogger(__name__)
 _CHANNEL_LIST = re.compile(r"\(@([^)]*)\)")
 _CHANNEL_ITEM = re.compile(r"\s*(\d+)\s*(?::\s*(\d+)\s*)?")
 _ERROR_QUERIES = {"SYST:ERR?", "SYSTEM:ERROR?"}
+_GROUPED_COUNT_MODES = frozenset({"physical", "groups"})
+_GROUP_CATALOG = {"SYST:GRO:CAT?", "SYSTEM:GROUP:CATALOG?"}
+_GROUP_DEFINE = {"SYST:GRO:DEF", "SYSTEM:GROUP:DEFINE"}
+_GROUP_DELETE = {"SYST:GRO:DEL", "SYSTEM:GROUP:DELETE"}
+_GROUP_DELETE_ALL = {"SYST:GRO:DEL:ALL", "SYSTEM:GROUP:DELETE:ALL"}
+_REBOOT = {"SYST:REB", "SYSTEM:REBOOT"}
 
 #: Repeat counts and slew rates report INFinity as 9.9E37.
 _INFINITE = 9.9e37
@@ -86,6 +92,44 @@ def _validated_models(models: dict[int, str]) -> dict[int, str]:
             f"models must map contiguous integer channels 1..N (N <= 4), got {list(models)}"
         )
     return dict(sorted(models.items()))
+
+
+def _validated_groups(
+    groups: Iterable[Iterable[int]] | None, channels: dict[int, _ChannelState]
+) -> tuple[tuple[int, ...], ...]:
+    """Power-on groups: two or more installed, identical, non-SMU channels; none shared."""
+    result: list[tuple[int, ...]] = []
+    seen: set[int] = set()
+    for raw in groups or ():
+        group = tuple(sorted(raw))
+        if (
+            len(group) < 2
+            or len(set(group)) != len(group)
+            or any(type(channel) is not int or channel not in channels for channel in group)
+        ):
+            raise ValueError(f"a group needs two or more installed channels, got {raw!r}")
+        if seen & set(group):
+            raise ValueError(f"channel groups must not share a channel, got {raw!r}")
+        error = _group_definition_error(group, channels)
+        if error is not None:
+            raise ValueError(f"group {raw!r} cannot be defined: {error[1]}")
+        seen |= set(group)
+        result.append(group)
+    return tuple(sorted(result))
+
+
+def _group_definition_error(
+    group: tuple[int, ...], channels: dict[int, _ChannelState]
+) -> tuple[int, str] | None:
+    states = [channels[channel] for channel in group]
+    # Output grouping does not apply to N678xA SMUs (N6705 Programmer's
+    # Reference, SYST:GRO:DEF note). The manual names no error code for it;
+    # +310 is the documented "not supported by this model" error.
+    if any(state.is_smu for state in states):
+        return 310, "The command is not supported by this model"
+    if len({(state.model, state.option) for state in states}) != 1:
+        return 311, "This group of channel has non-identical features"
+    return None
 
 
 def _new_sequence_step(shape: str = "PULS") -> dict[str, Any]:
@@ -256,9 +300,15 @@ class SimN6700Instrument:
         *,
         mainframe_model: str = "N6705C",
         sequence_step_base: int = 0,
+        channel_groups: Iterable[Iterable[int]] | None = None,
+        grouped_channel_count: str = "physical",
     ) -> None:
         if sequence_step_base not in {0, 1}:
             raise ValueError("sequence_step_base must be 0 or 1")
+        if grouped_channel_count not in _GROUPED_COUNT_MODES:
+            raise ValueError(
+                f"grouped_channel_count must be one of {sorted(_GROUPED_COUNT_MODES)}"
+            )
         models = _validated_models(
             models or {1: "N6751A", 2: "N6781A", 3: "SIM_LOAD", 4: "N6731B"}
         )
@@ -300,6 +350,16 @@ class SimN6700Instrument:
             )
             for channel, state in self.channels.items()
         }
+        # Paralleled output groups (SYST:GRO). ``defined_groups`` is the
+        # non-volatile definition that SYST:GRO:DEF/DEL change and SYST:GRO:CAT?
+        # reports; ``active_groups`` is what the outputs obey, and only follows
+        # the definition after SYST:REB (a definition takes effect on reboot).
+        # ``channel_groups`` are groups already in effect at power-on.
+        self.defined_groups = _validated_groups(channel_groups, self.channels)
+        self.active_groups = self.defined_groups
+        # The manuals do not say whether SYST:CHAN:COUN? counts physical
+        # channels or groups once outputs are grouped: "physical" or "groups".
+        self.grouped_channel_count = grouped_channel_count
         self.errors: list[tuple[int, str]] = []
         self.remote_state = "LOC"
         self.watchdog_enabled = False
@@ -890,11 +950,65 @@ class SimN6700Instrument:
                     raise _RejectedMessageError(
                         -222, f"Data out of range: channel {channel} is not installed"
                     )
+            # A group is addressed through its lowest channel; channel-specific
+            # commands to another member are refused (+312). SYSTem commands
+            # (group definition, module identity) are not channel settings.
+            if not unit.upper().startswith("SYST"):
+                for channel in range(first, last + 1):
+                    if channel in self._group_members():
+                        raise _RejectedMessageError(
+                            312, "The command is disabled when the channel is grouped"
+                        )
 
     _MESSAGE_STATE: ClassVar[tuple[str, ...]] = (
         "remote_state", "watchdog_enabled", "watchdog_delay_s", "array_format", "array_border",
-        "global_arb_trigger_source",
+        "global_arb_trigger_source", "defined_groups", "active_groups",
     )
+
+    def _group_members(self) -> dict[int, int]:
+        """Each grouped channel other than the lowest, mapped to the group's lowest channel."""
+        return {member: group[0] for group in self.active_groups for member in group[1:]}
+
+    def _group_catalog(self) -> str:
+        grouped = {channel for group in self.defined_groups for channel in group}
+        entries = list(self.defined_groups) + [
+            (channel,) for channel in self.channels if channel not in grouped
+        ]
+        return ",".join(
+            '"' + ",".join(str(channel) for channel in group) + '"'
+            for group in sorted(entries)
+        )
+
+    def _define_group(self, command: str) -> None:
+        group = tuple(sorted(set(parse_channel_list(command))))
+        if len(group) < 2:
+            raise _RejectedMessageError(-222, "Data out of range: a group needs two or more channels")
+        error = _group_definition_error(group, self.channels)
+        if error is not None:
+            raise _RejectedMessageError(*error)
+        if any(set(group) & set(existing) for existing in self.defined_groups):
+            # Not documented; refuse rather than guess how groups would merge.
+            raise _RejectedMessageError(-221, "Settings conflict: channel is already grouped")
+        self.defined_groups = tuple(sorted((*self.defined_groups, group)))
+
+    def _delete_group_channel(self, command: str) -> None:
+        channel = _integer(self._argument_values(command)[0])
+        if channel not in self.channels:
+            raise _RejectedMessageError(-222, f"Data out of range: channel {channel}")
+        remaining: list[tuple[int, ...]] = []
+        for group in self.defined_groups:
+            kept = tuple(item for item in group if item != channel)
+            if len(kept) >= 2:
+                remaining.append(kept)
+        self.defined_groups = tuple(remaining)
+
+    def _reboot(self) -> None:
+        """SYST:REB: back to the power-on state with the defined groups in effect."""
+        self.active_groups = self.defined_groups
+        for channel in self.channels:
+            self._reset_channel(channel)
+        self.global_arb_trigger_source = "IMM"
+        self.errors.clear()
 
     def _checkpoint(self) -> Callable[[], None]:
         """Capture the programmable state; the returned function restores it in place."""
@@ -1037,7 +1151,23 @@ class SimN6700Instrument:
         if header in _ERROR_QUERIES:
             return self._next_error()
         if header in {"SYST:CHAN:COUN?", "SYSTEM:CHANNEL:COUNT?"}:
+            if self.grouped_channel_count == "groups":
+                return str(len(self.channels) - len(self._group_members()))
             return str(len(self.channels))
+        if header in _GROUP_CATALOG:
+            return self._group_catalog()
+        if header in _GROUP_DEFINE:
+            self._define_group(norm)
+            return None
+        if header in _GROUP_DELETE_ALL:
+            self.defined_groups = ()
+            return None
+        if header in _GROUP_DELETE:
+            self._delete_group_channel(norm)
+            return None
+        if header in _REBOOT:
+            self._reboot()
+            return None
         if header in {"SYST:CHAN:MOD?", "SYSTEM:CHANNEL:MODEL?"}:
             return self._query_values(self._channels_from_command(norm), "model")
         if header in {"SYST:CHAN:OPT?", "SYSTEM:CHANNEL:OPTION?"}:
@@ -1169,8 +1299,13 @@ class SimN6700Instrument:
                 self._push_error(-222, f"Data out of range: {argument}")
                 return None
             enabled = argument in {"ON", "1"}
+            members = self._group_members()
             for channel in self._channels_from_command(norm):
                 self.channels[channel].enabled = enabled
+                # Paralleled members follow the group's lowest channel.
+                for member, master in members.items():
+                    if master == channel:
+                        self.channels[member].enabled = enabled
             return None
 
         if header == "FUNC?":
@@ -1948,12 +2083,16 @@ def build_simulated_transport(
     *,
     mainframe_model: str = "N6705C",
     sequence_step_base: int = 0,
+    channel_groups: Iterable[Iterable[int]] | None = None,
+    grouped_channel_count: str = "physical",
 ) -> ScriptedScpiTransport:
     """Build a scripted transport whose replies come from :class:`SimN6700Instrument`."""
     instrument = SimN6700Instrument(
         models,
         mainframe_model=mainframe_model,
         sequence_step_base=sequence_step_base,
+        channel_groups=channel_groups,
+        grouped_channel_count=grouped_channel_count,
     )
     transport = ScriptedScpiTransport(
         descriptor=TransportDescriptor(kind="simulated", address="sim://n6700"),

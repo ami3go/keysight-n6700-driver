@@ -280,7 +280,8 @@ def run_hil_plan(driver: Any, plan: HilPlan, output: Path) -> dict[str, Any]:
         if not _safe_state(driver, plan.channel):
             raise RuntimeError("selected load input cannot be verified OFF")
         # Refuse to change or test anything while an unrelated output is ON.
-        for number in range(1, driver.channel_count() + 1):
+        # Addressable outputs only; a paralleled group is read through its lowest channel.
+        for number in driver.list_channels():
             if number != plan.channel:
                 response = driver.query_scpi(f"OUTP? (@{number})").strip()
                 if response not in ("0", "+0"):

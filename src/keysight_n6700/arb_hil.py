@@ -680,7 +680,9 @@ def _verify_hardware(driver: Any, plan: ArbHilPlan) -> dict[str, Any]:
 
 
 def _preflight_outputs(driver: Any, plan: ArbHilPlan) -> None:
-    for number in range(1, driver.channel_count() + 1):
+    # Addressable outputs only: a paralleled group (SYST:GRO) is read through
+    # its lowest channel; the instrument refuses OUTP? to the other members.
+    for number in driver.list_channels():
         state = driver.query_scpi(f"OUTP? (@{number})").strip()
         if state not in ("0", "+0"):
             who = "selected" if number == plan.channel else "unreviewed"

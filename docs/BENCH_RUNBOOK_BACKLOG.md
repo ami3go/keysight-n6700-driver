@@ -83,6 +83,37 @@ Prerequisite: section 0 passes; an N679xA load channel; no DUT connected.
   and no error is queued. Until then the driver keeps refusing
   `restore_measurement_defaults()` during a held capture.
 
+## 5. Issue #73: paralleled output groups (`SYST:GRO`)
+
+Prerequisite: section 0 passes; two identical, non-SMU modules (e.g. two
+N6775A, or two N6791A) whose output and sense terminals are wired in parallel
+as the user's guide describes; no DUT connected. Restore the grouping
+afterwards (`SYST:GRO:DEL:ALL`, `SYST:REB`) and remove the parallel wiring.
+
+1. Before grouping, record `SYST:CHAN:COUN?` and `SYST:GRO:CAT?`.
+2. `SYST:GRO:DEF (@1,2)` (adjust to the paralleled channels). Without rebooting,
+   record `SYST:GRO:CAT?`, `SYST:CHAN:COUN?`, and whether `OUTP ON,(@2)` /
+   `OUTP OFF,(@2)` are accepted (`SYST:ERR?`). This answers whether the catalog
+   reports a group that is not yet in effect.
+3. `SYST:REB`, reconnect, then record `SYST:CHAN:COUN?` (physical channels or
+   groups?), `SYST:GRO:CAT?`, `SYST:CHAN:MOD? (@1:N)`, and the replies and
+   `SYST:ERR?` entries for `OUTP? (@2)`, `OUTP OFF,(@2)` and `OUTP OFF,(@1:N)`
+   (does one member in a channel list reject the whole command, or only that
+   channel?). Note whether `OUTP? (@2)` answers at all or times out.
+4. With the group in effect: `OUTP ON,(@1)` at 0 V, then `shutdown_all()`;
+   save the protocol trace and the returned result. Pass: every channel,
+   including the member, is reported, the outputs are OFF on the front panel,
+   and the trace shows `OUTP OFF` and `OUTP?` to the masters only (plus the
+   member `OUTP OFF` that the instrument refuses with +312).
+5. Run `discover_modules()` and `list_channels()`; pass: only the masters
+   are listed and `channel_groups()` matches `SYST:GRO:CAT?`.
+6. If an N678xA is installed, record whether `SYST:GRO:CAT?` answers on that
+   mainframe and what it returns.
+
+Record everything in `$RUN/channel_groups.txt` and attach it to #73. Any
+answer that differs from the driver's assumptions in `docs/safety.md`
+("Paralleled output groups") needs a driver change.
+
 ## What I can do afterwards
 
 Hand me the `results/bench_<date>/` logs and I will write the gate/doc changes,
