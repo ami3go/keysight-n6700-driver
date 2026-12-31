@@ -303,6 +303,31 @@ class AcquisitionCoordinator:
             f"{command!r} from another thread rejected"
         )
 
+    def require_no_acquisition_change(self, alias: str, operation: str) -> None:
+        """Refuse a typed operation that changes acquisition settings during a held capture.
+
+        For calls outside the capture's own configure/trigger/fetch/abort
+        path that rewrite ``SENS:SWE:*`` / ``SENS:FUNC:*``. The commands
+        themselves stay allowed for the owner, because its own configure and
+        abort send them, so the whole operation is refused instead: by the
+        owner like a capture-destroying ``MEASure``, by any other thread like
+        every other conflicting call. It is not known whether such a change
+        keeps a completed, unfetched buffer (#102). Call this before any I/O.
+        """
+        with self._lock:
+            owner = self._owners.get(alias)
+        if owner is None:
+            return
+        if owner.thread_id == threading.get_ident():
+            raise DriverResourceConflictError(
+                f"{operation} would change the acquisition settings of the capture held "
+                f"on channel {owner.channel}; fetch or abort it first"
+            )
+        raise DriverResourceBusyError(
+            f"digitizer acquisition on channel {owner.channel} owns {alias}; "
+            f"{operation} from another thread rejected{owner.recovery_hint}"
+        )
+
     @classmethod
     def _is_exempt(cls, unit: str) -> bool:
         """Emergency OFF/abort units, which must never be blocked by a lease.

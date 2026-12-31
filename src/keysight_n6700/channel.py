@@ -154,6 +154,8 @@ class _DriverProtocol(Protocol):
 
     def _require_digitize_access(self, command: str) -> None: ...
 
+    def _require_no_acquisition_change(self, operation: str) -> None: ...
+
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes: ...
 
     def _channel_supports_digitizing(self, channel: int) -> bool: ...
@@ -4619,7 +4621,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         so there is no correct pre-capture snapshot to return to. Sets 1024
         points at 20.48 us, zero offset, and enables voltage (plus current
         where the module measures both simultaneously). Not allowed while a
-        capture is configured or in flight.
+        capture is configured or in flight, and not while any capture on this
+        mainframe is held (completed but not yet fetched or aborted): it is
+        not known whether a sweep change keeps that buffer (#102).
         """
         self._require_digitizing()
         self._acquisition.require(
@@ -4628,6 +4632,8 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             AcquisitionState.FETCHED,
             AcquisitionState.ABORTED,
         )
+        if getattr(self, "_discovery_valid", True):  # else the I/O reports the stale handle
+            self._driver._require_no_acquisition_change("restore_measurement_defaults()")
         target = _SenseState(
             voltage_enabled=True,
             current_enabled=bool(self.capabilities.supports_simultaneous_vi),
