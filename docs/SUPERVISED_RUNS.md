@@ -61,6 +61,18 @@ infinite count.
    queued SCPI error), and an exception from `abort_requested`. A failed write is
    not proof the output is off. Nothing is retried, and the supervisor never sends
    a trigger.
+
+   The call also raises `DriverOperationUncertainError` when the channel handle is
+   revoked during the run without a stop: another thread's call faulted the
+   transport, or the alias was disconnected with the shutdown on disconnect turned
+   off. `superseded` always means that the run was stopped or re-armed. After such
+   an error nothing guards the run any more, and nothing could be sent to stop it:
+   use the output-off path that does not depend on this session. The ordinary
+   `wait_*_transient_*()` calls, also those for loads, raise the same error.
+
+   `discover_modules()` would revoke the handles too, so it is refused while a
+   source or load transient is armed or running on the alias. Wait for completion
+   or abort first.
 6. The shared session lock is never held across polls, so other channels keep
    working. Each poll issues three queries (`STAT:OPER:COND?`, `STAT:QUES:COND?`,
    `OUTP?`), so choose `poll_interval_s` with transport load in mind; it is capped

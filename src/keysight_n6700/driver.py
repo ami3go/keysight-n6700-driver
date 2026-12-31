@@ -1666,11 +1666,26 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     @capability("channel.module.discover", category="channel", risk_level="none")
     def discover_modules(self, alias: str | None = None) -> dict[int, ChannelCapabilities]:
+        """Read the installed modules and replace all channel handles of the alias.
+
+        Refused, before any I/O, while a digitizer capture is held or while a
+        source or load transient is armed or running: wait for it to complete
+        or abort it first. A run that has ended counts as running until a
+        ``wait_*_transient_complete()``, a supervisor or an abort has seen it.
+        """
         key = self._resolve_alias(alias)
         self._digitize_leases.require_idle(key, "discover_modules")
         entry = self._entry(key)
         with entry.lock:
             discovery = self._discovery.setdefault(key, _AliasDiscovery())
+            for number, active_channel in sorted(discovery.channels.items()):
+                # Revoking its handle would take away the means to stop the run (#131).
+                if active_channel._transient_in_progress():
+                    raise DriverPreconditionError(
+                        f"discover_modules() refused: a transient is armed or running on "
+                        f"channel {number}; wait for it to complete or abort it first",
+                        details={"channel": number},
+                    )
             # A stale channel handle must not outlive a discovery attempt, even
             # when a model/option query times out part way through rediscovery.
             for previous_channel in discovery.channels.values():

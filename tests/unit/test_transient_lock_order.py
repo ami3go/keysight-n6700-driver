@@ -228,13 +228,19 @@ def test_transient_call_and_teardown_do_not_deadlock(
     drv.disconnect_all()
 
 
+@pytest.mark.parametrize(("name", "until"), [("abort", "trigger"), ("arm", "arm")])
 @pytest.mark.parametrize("channel", [SOURCE, LOAD])
-def test_transient_call_and_rediscovery_do_not_deadlock(channel: int) -> None:
+def test_transient_call_and_rediscovery_do_not_deadlock(
+    channel: int, name: str, until: str
+) -> None:
     drv = _bench()
-    paused = _Paused(drv, channel, "arm", "arm")
+    paused = _Paused(drv, channel, name, until)
     other = paused.race(drv.discover_modules, drv.channel(channel), "_invalidate_discovery")
     assert paused.worker.error is None
-    assert other.error is None
+    if name == "arm":  # an armed transient refuses the rediscovery (#131)
+        assert isinstance(other.error, DriverPreconditionError)
+    else:
+        assert other.error is None
     drv.disconnect()
 
 

@@ -18,6 +18,7 @@ from scpi_driver_core.scpi.parsers import parse_bool, parse_float, parse_int
 from ._translate import translated
 from .acquisition import AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, DigitizeTiming
 from .exceptions import (
+    OPERATOR_ACTION_REQUIRED,
     DriverArgumentValueError,
     DriverCommandRejectedError,
     DriverError,
@@ -404,6 +405,10 @@ class BaseChannel:
         """Revoke stale channel handles on rediscovery/disconnect."""
         self._discovery_valid = False
 
+    def _transient_in_progress(self) -> bool:
+        """Whether a transient is armed or running as far as this handle knows. No I/O."""
+        return False
+
     def _forget_profile(self, *, reset: bool = False) -> None:
         """Drop the cached LIST/ARB/STEP profile the instrument no longer holds.
 
@@ -627,6 +632,19 @@ class BaseChannel:
             )
 
 
+_TRANSIENT_IN_PROGRESS = frozenset({"armed", "ready", "triggered"})
+
+
+def _lost_transient_error(channel: int, output: str) -> DriverOperationUncertainError:
+    """The handle was revoked while its transient was armed or running."""
+    return DriverOperationUncertainError(
+        f"the handle of channel {channel} was revoked by a transport fault, a reconnect or a "
+        f"disconnect without a shutdown; its transient may still be running with the {output} ON",
+        details={"channel": channel},
+        recovery_action=OPERATOR_ACTION_REQUIRED,
+    )
+
+
 def configure_then_enable(
     channels: Sequence[BaseChannel],
     program: Callable[[], None],
@@ -731,10 +749,18 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         self._transient_continuous = False
         self._transient_triggered_at: float | None = None
         self._sequence_step_base: int | None = None
+        self._transient_lost = False
+
+    def _transient_in_progress(self) -> bool:
+        return self._transient_state in _TRANSIENT_IN_PROGRESS
 
     def _invalidate_discovery(self) -> None:
         super()._invalidate_discovery()
         with self._transient_lock:
+            # Revoking the handle stops nothing on the instrument. "unknown":
+            # an abort was tried and failed.
+            if self._transient_state in {*_TRANSIENT_IN_PROGRESS, "unknown"}:
+                self._transient_lost = True
             self._transient_generation += 1
             self._transient_config = None
             self._transient_state = "unknown"
@@ -2560,6 +2586,8 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             raise DriverPreconditionError("stale or foreign voltage-transient token")
 
     def _require_not_superseded(self, token: VoltageTransientToken) -> None:
+        if self._transient_lost:
+            raise _lost_transient_error(self.channel, "output")
         if token.generation != self._transient_generation:
             raise DriverOperationUncertainError(
                 "voltage transient was aborted or reconfigured while waiting",
@@ -2611,8 +2639,9 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
                 )
         except BaseException as primary:
             # A superseded generation was already aborted by someone else;
-            # aborting again could cancel a newer arm.
-            if token.generation == self._transient_generation:
+            # aborting again could cancel a newer arm. A lost handle sends
+            # nothing, but the failed cleanup belongs in the error.
+            if token.generation == self._transient_generation or self._transient_lost:
                 self._cleanup_failed_voltage_transient(primary)
             raise
 
@@ -2809,7 +2838,10 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         ``INIT:CONT:TRAN OFF`` + ``ABOR:TRAN`` + ``OUTP OFF`` and leaves the
         channel in the ``'unknown'`` state: a failed write is not proof the
         output is off, so the original error is re-raised with the cleanup
-        outcome attached and nothing is retried.  ``poll_interval_s`` is capped
+        outcome attached and nothing is retried.  The same goes for a fault in
+        another thread's call and for a disconnect without a shutdown: they
+        revoke this channel handle but do not stop the run, so the call raises
+        and never reports ``'superseded'``.  ``poll_interval_s`` is capped
         at ``maximum_runtime_s``; each poll issues three queries.  The shared
         session lock is never held across polls.
         """
@@ -2841,7 +2873,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         try:
             while True:
                 elapsed = monotonic() - started
-                if token.generation != self._transient_generation:
+                if token.generation != self._transient_generation and not self._transient_lost:
                     reason = "superseded"
                     break
                 status = self._token_status(token)
@@ -2866,7 +2898,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
                 return SupervisedTransientResult(
                     self.channel, "superseded", monotonic() - started, False, False, None
                 )
-            if token.generation == self._transient_generation:
+            if token.generation == self._transient_generation or self._transient_lost:
                 self._supervisor_emergency_stop(primary)
             raise
         return self._finish_supervised_run(
@@ -2891,6 +2923,10 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         # Held across the generation check and the abort so a concurrent
         # re-arm cannot slip in between and be cancelled by this stop.
         with self._channel_transaction(self._transient_lock):
+            if self._transient_lost:
+                lost = _lost_transient_error(self.channel, "output")
+                self._supervisor_emergency_stop(lost)
+                raise lost
             if token.generation != self._transient_generation:
                 return SupervisedTransientResult(
                     self.channel, "superseded", elapsed_s, False, False, None
@@ -3207,13 +3243,20 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self._profile_config: LoadProfileConfiguration | None = None
         self._profile_trigger_source = "bus"
         self._profile_triggered_at: float | None = None
+        self._profile_lost = False
 
     def _invalidate_discovery(self) -> None:
         super()._invalidate_discovery()
         with self._profile_lock:
+            # See PowerSupplyChannel._invalidate_discovery().
+            if self._profile_state in {*_TRANSIENT_IN_PROGRESS, "unknown"}:
+                self._profile_lost = True
             self._profile_generation += 1
             self._profile_config = None
             self._profile_state = "unknown"
+
+    def _transient_in_progress(self) -> bool:
+        return self._profile_state in _TRANSIENT_IN_PROGRESS
 
     def _forget_profile(self, *, reset: bool = False) -> None:
         with self._profile_lock:
@@ -4132,6 +4175,8 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverPreconditionError("stale or foreign load-transient token")
 
     def _require_profile_not_superseded(self, token: LoadTransientToken) -> None:
+        if self._profile_lost:
+            raise _lost_transient_error(self.channel, "load input")
         if token.generation != self._profile_generation:
             raise DriverOperationUncertainError(
                 "load transient was aborted or reconfigured while waiting",
@@ -4186,8 +4231,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 poll_until(predicate, timeout_s=timeout_s, interval_s=poll_interval_s, description=description)
         except BaseException as primary:
             # A superseded generation was already aborted; aborting again
-            # could cancel a newer arm.
-            if token.generation == self._profile_generation:
+            # could cancel a newer arm. A lost handle sends nothing, but the
+            # failed cleanup belongs in the error.
+            if token.generation == self._profile_generation or self._profile_lost:
                 self._cleanup_failed_load_transient(primary)
             raise
 
