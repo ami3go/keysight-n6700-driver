@@ -15,13 +15,13 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+import scpi_driver_core.transport.visa as visa_module
+from scpi_driver_core.transport.models import TransportState
 
 import keysight_n6700.driver as driver_module
-import scpi_driver_core.transport.visa as visa_module
 from keysight_n6700 import N6700, DriverError, DriverOperationUncertainError
 from keysight_n6700.exceptions import DriverResourceBusyError
 from keysight_n6700.simulator import build_simulated_transport
-from scpi_driver_core.transport.models import TransportState
 
 _JOIN_S = 5.0
 _MODELS = {1: "N6762A", 2: "N6791A"}

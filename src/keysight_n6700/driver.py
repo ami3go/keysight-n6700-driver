@@ -367,6 +367,22 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._recover_abandoned_digitize(alias, "session replacement")
         self._digitize_leases.require_idle(alias, "session replacement")
 
+    def _precheck_session_replacement(self, alias: str) -> None:
+        # Before the new transport opens, without I/O or the alias lock: a live
+        # capture refuses the replacement before anything is sent anywhere.
+        # What _require_session_replacement_allowed recovers under the lock (a
+        # faulted transport's lease, an abandoned capture) is left to it.
+        with self._registry_lock:
+            entry = self._aliases.get(alias)
+        if entry is None or entry.session.transport.state in {
+            TransportState.FAULTED,
+            TransportState.CLOSED,
+        }:
+            return
+        owner = self._digitize_leases.owner(alias)
+        if owner is not None and not owner.is_abandoned:
+            self._digitize_leases.require_idle(alias, "session replacement")
+
     def _on_terminal_transport_fault(self, alias: str, session: ScpiSession) -> None:
         # Called only after the byte transport reports a terminal fault.
         # Resource bookkeeping release MUST NOT be confused with a proven ABORt
@@ -734,9 +750,20 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             reset_on_connect: send ``*RST`` after opening. Defaults to ``False``.
             clear_errors_on_connect: drain the error queue after opening. Defaults to ``False``.
             replace: allow replacing an existing session with the same alias.
-                Invalid arguments are rejected before the existing session is
-                touched. Otherwise it is shut down and closed before the new
-                one opens, so a failed open leaves the alias disconnected.
+                Invalid arguments, a digitizer capture held on the existing
+                session and a new session that cannot be opened (unreachable
+                host, missing PyVISA, a VISA resource that is busy or locked,
+                a rejected ``*IDN?``) all leave the existing session published,
+                usable and untouched: nothing is sent to it, its outputs stay
+                as they are. The new session is opened and identified first,
+                while the alias stays usable; only then is the existing one
+                shut down (unless the shutdown on disconnect is off) and
+                closed, and the new one published. Both are open to the
+                instrument for that moment. An exclusive VISA resource that
+                cannot be opened twice is not retried after closing the
+                existing session: ``disconnect()`` first, then ``connect()``.
+                If the shutdown of the existing session cannot be verified,
+                that is logged and the new session is published all the same.
             protocol_trace: a path (or open ``TraceObserver``, such as
                 ``scpi_driver_core.tracing.observer.RecordingTraceObserver``)
                 to record every SCPI write/read at the transport boundary.
@@ -790,13 +817,12 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         # One transaction: the reset, discovery and failure cleanup below may only
         # ever act on the session opened here, never on another thread's.
         with self._connect_transaction(
-            key, replace=replace_existing, prepare=prepare
+            key, replace=replace_existing, prepare=prepare, probe=False
         ) as prepared:
             self._connect_session(
                 key,
                 prepared,
                 resource=str(resource or ""),
-                probe=False,
                 timeout_s=effective_timeout,
             )
             self._discovery[key] = _AliasDiscovery()

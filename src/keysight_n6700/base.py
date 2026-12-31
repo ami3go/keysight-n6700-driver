@@ -157,11 +157,17 @@ class TransportBuild:
 
 @dataclass
 class _PreparedSession:
-    """An unopened session whose arguments were accepted."""
+    """A session whose arguments were accepted, not published yet.
+
+    Until an alias entry adopts it, :meth:`BaseInstrument._connect_transaction`
+    closes it and releases its resources on the way out.
+    """
 
     build: TransportBuild
     session: ScpiSession
-    adopted: bool = False  # an alias entry now owns ``build.release``
+    probe: bool = False
+    opened: bool = False  # opened and its identity accepted
+    adopted: bool = False  # an alias entry now owns the session and ``build.release``
     early_off_failure: Exception | None = None
 
 
@@ -200,6 +206,13 @@ class BaseInstrument:
 
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
         """Validate replacement while the alias operation lock is held."""
+
+    def _precheck_session_replacement(self, alias: str) -> None:
+        """Refuse a replacement early: before the new open, without I/O or the alias lock.
+
+        Only a fast path; :meth:`_require_session_replacement_allowed` decides
+        under the alias lock.
+        """
 
     def _on_terminal_transport_fault(self, alias: str, session: ScpiSession) -> None:
         """A terminal byte-transport fault invalidates driver-local resource ownership.
@@ -263,7 +276,12 @@ class BaseInstrument:
 
     @contextmanager
     def _connect_transaction(
-        self, key: str, *, replace: bool, prepare: Callable[[], _PreparedSession]
+        self,
+        key: str,
+        *,
+        replace: bool,
+        prepare: Callable[[], _PreparedSession],
+        probe: bool = False,
     ) -> Iterator[_PreparedSession]:
         """Hold the lock of ``key`` alone for a whole connect.
 
@@ -272,6 +290,15 @@ class BaseInstrument:
         before the wait for the lock, so that everything that can reject the
         arguments does so before the outputs of a session being replaced are
         touched: a typo must not switch them off.
+
+        A replacement also opens the new session, and checks its identity,
+        before it waits for the lock, so that an unreachable host leaves the
+        session being replaced published and untouched (#101). The alias is
+        not held meanwhile, so a slow open does not block it. Before that open,
+        :meth:`_precheck_session_replacement` refuses what it can without I/O.
+
+        A session that no alias entry adopted is closed on the way out, on
+        every path.
         """
         with self._registry_lock:
             locks = dict(self._alias_locks)
@@ -294,7 +321,11 @@ class BaseInstrument:
             # Refuse at once rather than wait out a long operation on the alias.
             self._require_alias_free(key)
         prepared = prepare()
+        prepared.probe = probe
         try:
+            if replace:
+                self._precheck_session_replacement(key)
+                self._open_prepared(prepared)
             with self._teardown_lock(key) if replace else self._alias_lock(key) as early_off:
                 if not replace:
                     self._require_alias_free(key)
@@ -303,6 +334,8 @@ class BaseInstrument:
                 yield prepared
         finally:
             if not prepared.adopted:
+                with suppress(Exception):
+                    prepared.session.close()  # idempotent, also if it never opened
                 with suppress(Exception):
                     prepared.build.release()
 
@@ -341,25 +374,42 @@ class BaseInstrument:
             raise
         return _PreparedSession(build, session)
 
+    def _open_prepared(self, prepared: _PreparedSession) -> None:
+        """Open the prepared session and check its identity; publish nothing.
+
+        Holds no alias lock and no registry lock. On failure the caller's
+        :meth:`_connect_transaction` closes the session.
+        """
+        with translated(operation="connect"):
+            prepared.session.open(probe=prepared.probe, validate_identity=self._validate_from_core)
+        prepared.opened = True
+
     def _connect_session(
         self,
         key: str,
         prepared: _PreparedSession,
         *,
         resource: str,
-        probe: bool,
         timeout_s: float | None,
     ) -> ScpiSession:
-        """Close the session being replaced, if any, and open the prepared one.
+        """Open the prepared session if needed, close the one it replaces, publish it.
 
-        Runs inside :meth:`_connect_transaction`.
+        Runs inside :meth:`_connect_transaction`. A replacement opened the new
+        session already, so the old one is only shut down and closed once the
+        new one is known to work. If that teardown fails, it is logged and the
+        new session is published all the same, as before #101. Either the new
+        session is published completely or it is closed.
         """
         build, session = prepared.build, prepared.session
         previous = self._aliases.get(key)
         if previous is not None:
-            # A lease check outside the alias lock can race a new acquisition;
-            # validate and tear down the same old session under the lock.
+            # The check before the open ran without the alias lock and can race
+            # a new acquisition; validate and tear down the same old session
+            # under the lock. A refusal leaves it untouched.
             self._require_session_replacement_allowed(key, previous.session)
+        if not prepared.opened:
+            self._open_prepared(prepared)
+        if previous is not None:
             self._disconnect_session(
                 key, raise_on_error=False, early_off_failure=prepared.early_off_failure
             )
@@ -375,13 +425,11 @@ class BaseInstrument:
         prepared.adopted = True
 
         try:
-            with translated(operation="connect"):
-                session.open(probe=probe, validate_identity=self._validate_from_core)
-                # Publish only a verified session; the registry lock is
-                # not held during the I/O above.
-                with self._registry_lock:
-                    self._registry.register(key, session, replace=True)
-                    self._aliases[key] = entry
+            # Publish only a verified session; the registry lock is not held
+            # during the open.
+            with translated(operation="connect"), self._registry_lock:
+                self._registry.register(key, session, replace=True)
+                self._aliases[key] = entry
             self._set_state(key, SessionState.CONNECTED)
             self._on_connected(key, session)
             return session
