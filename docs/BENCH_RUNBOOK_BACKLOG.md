@@ -116,6 +116,18 @@ Record everything in `$RUN/channel_groups.txt` and attach it to #73. Any
 answer that differs from the driver's assumptions in `docs/safety.md`
 ("Paralleled output groups") needs a driver change.
 
+## 6. Issue #129: `OUTP:PROT:CLE` after an output-off
+
+The Programmer's Reference says the clear restores the output "to the state it was
+in before the fault condition occurred". The driver relies on an `OUTP OFF` sent
+while the channel is tripped to change that state. At a harmless voltage, with no DUT:
+
+1. Output ON, trip it (for example lower the OVP below the setpoint). Record
+   `OUTP? (@1)` while it is tripped. If it reads 0, `restore_output=True` never
+   restores the output.
+2. Remove the cause, send `OUTP OFF,(@1)`, then `OUTP:PROT:CLE (@1)`; pass:
+   `OUTP? (@1)` reads 0 and the output voltage stays at zero.
+
 ## What I can do afterwards
 
 Hand me the `results/bench_<date>/` logs and I will write the gate/doc changes,

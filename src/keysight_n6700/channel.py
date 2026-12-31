@@ -612,45 +612,54 @@ class BaseChannel:
         """Clear protection without allowing the clear operation to re-energize unexpectedly.
 
         ``force_output_off_first`` is retained for API compatibility. For safety,
-        version 0.6+ always commands OFF before clearing a latched protection.
+        version 0.6+ always commands OFF before clearing a latched protection,
+        and the clear is sent only once OFF has been read back.
+
+        The whole call holds the alias lock. ``restore_output=True`` follows the
+        rules of every checked enable: nothing is switched on over a queued SCPI
+        error, a failed enable is switched off again, and after an emergency
+        output-off during the call the output stays OFF (``LPDS-SAF-030``).
         """
         del force_output_off_first
-        before_prot = self.get_protection_status()
-        before_state = self._get_enable_state()
-        if before_state is not None:
-            self._set_enable_state(False)
-        self._write(f"OUTP:PROT:CLE {self._chan}")
+        with self._channel_transaction():
+            before_prot = self.get_protection_status()
+            before_state = self._get_enable_state()
+            if before_state is not None:
+                # The clear returns the output to its state before the fault, so
+                # it must be known to be OFF by then.
+                self._set_enable_state_verified(False)
+            self._write(f"OUTP:PROT:CLE {self._chan}")
 
-        if verify_cleared:
-            with translated(operation="clear_protection"):
-                poll_until(
-                    lambda: not self.get_protection_status().tripped,
-                    timeout_s=timeout_s,
-                    interval_s=0.05,
-                    description=f"channel {self.channel} protection cleared",
+            if verify_cleared:
+                with translated(operation="clear_protection"):
+                    poll_until(
+                        lambda: not self.get_protection_status().tripped,
+                        timeout_s=timeout_s,
+                        interval_s=0.05,
+                        description=f"channel {self.channel} protection cleared",
+                    )
+
+            restored = False
+            if restore_output and before_state:
+                self._configure_then_enable(lambda: None, enable=True, verify=True)
+                restored = True
+
+            after_prot = self.get_protection_status() if verify_cleared else before_prot
+            after_state = self._get_enable_state()
+            if restored and (after_state is not True or after_prot.tripped):
+                raise DriverOperationUncertainError(
+                    "output could not be confirmed active after protection clear",
+                    code="LPDS-STA-021",
                 )
-
-        restored = False
-        if restore_output and before_state:
-            self._driver.set_channel_enabled([self.channel], True)
-            restored = True
-
-        after_prot = self.get_protection_status() if verify_cleared else before_prot
-        after_state = self._get_enable_state()
-        if restored and (after_state is not True or after_prot.tripped):
-            raise DriverOperationUncertainError(
-                "output could not be confirmed active after protection clear",
-                code="LPDS-STA-021",
+            return ProtectionClearResult(
+                channel=self.channel,
+                protection_before=before_prot,
+                protection_after=after_prot,
+                output_state_before=before_state,
+                output_state_after=after_state,
+                restored_output=restored,
+                errors=tuple(self._driver.drain_errors()),
             )
-        return ProtectionClearResult(
-            channel=self.channel,
-            protection_before=before_prot,
-            protection_after=after_prot,
-            output_state_before=before_state,
-            output_state_after=after_state,
-            restored_output=restored,
-            errors=tuple(self._driver.drain_errors()),
-        )
 
 
 class PowerSupplyChannel(_ProfileCodec, BaseChannel):

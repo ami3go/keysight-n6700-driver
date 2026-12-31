@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+`clear_protection()` can no longer undo another thread's shutdown (#129). It read the output state, cleared the latch and re-enabled without holding the alias, so with `restore_output=True` it could switch an output back ON after a verified `shutdown_all()`. **Behavior change:** the call is now one sequence. It reads the output back as OFF before it sends `OUTP:PROT:CLE` and does not clear the latch otherwise. The restore follows the rules of the configure-then-enable calls: it is refused over a queued SCPI error, switched off again if it fails, and refused with `LPDS-SAF-030` after an emergency output-off.
+
 `get_last_shutdown_result()` no longer reports an old success (#128). When `shutdown_all()` raised, or when `disconnect()` ran with the automatic shutdown turned off, the result of an earlier, successful shutdown stayed in place although outputs could be ON. **Behavior change:** a shutdown that raises now leaves a result whose `success` is `False`, and a disconnect without a shutdown clears the result (`None`).
 
 The safety shutdown sends `OUTP OFF` before it reads the group catalog (#127). Since #73 it asked `SYST:GRO:CAT?` first. An instrument that does not answer that query (it is not documented for N678xA SMUs) loses the session through the timeout, so the intended fallback to `1..count` could not send anything and the outputs stayed ON. **Behavior change:** `OUTP OFF,(@1:N)` now goes out right after `SYST:CHAN:COUN?`; on a grouped mainframe the group masters then get their own `OUTP OFF`. Discovery reports the timeout itself instead of a later state error.
