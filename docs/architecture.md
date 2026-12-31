@@ -9,6 +9,7 @@ src/keysight_n6700/
   base.py            BaseInstrument — LPDS-003 session lifecycle/state machine
   channel.py          import point of the typed per-channel API; its parts:
     channel_base.py     BaseChannel, profile codec, checked enable
+    transient_lifecycle.py  transient state shared by sources and loads
     source_channel.py   PowerSupplyChannel, SMUChannel
     load_channel.py     ElectronicLoadChannel, load profiles
     load_digitizer.py   its digitizer (buffered measurements)
