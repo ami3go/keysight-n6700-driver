@@ -84,8 +84,14 @@
   the output state, operation status and protection status, and drain the error
   queue. The thread that owns the capture keeps its typed access except for
   calls that would destroy the capture: `measure_*`, `wait_for_*_in_range()`
-  (both send `MEASure`) and `self_test()` (`*TST?` forces a reset) raise
-  `DriverResourceConflictError`. Fetch or abort the capture first.
+  (both send `MEASure`), `self_test()` (`*TST?` forces a reset) and
+  `restore_measurement_defaults()` / `restore_load_measurement_defaults()`
+  (they rewrite the `SENS:SWE:*` / `SENS:FUNC:*` sweep settings, on any load
+  channel of that connection) raise `DriverResourceConflictError`, with the
+  same error code as a refused raw `MEAS`. Fetch or abort the capture first.
+  Whether an N679xA keeps a completed, unfetched buffer across a sweep change
+  is not documented and has not been bench-checked, so the restore is refused
+  to be safe (#102); reading the sweep settings stays allowed.
 - `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
   error queue. Errors queued earlier are logged, and do not make a shutdown with
   outputs read back OFF fail; an abort the instrument rejects does.

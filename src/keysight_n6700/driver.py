@@ -209,6 +209,9 @@ class _AliasFacade:
     def _require_digitize_access(self, command: str) -> None:
         self._driver._require_digitize_access(command, alias=self._alias)
 
+    def _require_no_acquisition_change(self, operation: str) -> None:
+        self._driver._require_no_acquisition_change(operation, alias=self._alias)
+
     def _query_binary_scpi(self, command: str, *, max_bytes: int) -> bytes:
         return self._driver._query_binary_scpi(command, max_bytes=max_bytes, alias=self._alias)
 
@@ -410,6 +413,15 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             if entry.session.transport.state in {TransportState.FAULTED, TransportState.CLOSED}:
                 return  # The I/O that follows reports the fault; a stale lease must not mask it.
             self._digitize_leases.require_typed_access(key, command)
+
+    def _require_no_acquisition_change(self, operation: str, alias: str | None = None) -> None:
+        """Refuse ``operation`` now, without I/O, while any thread holds a capture (#102)."""
+        key = self._resolve_alias(alias)
+        entry = self._entry(key)
+        with entry.lock:
+            if entry.session.transport.state in {TransportState.FAULTED, TransportState.CLOSED}:
+                return  # The I/O that follows reports the fault; a stale lease must not mask it.
+            self._digitize_leases.require_no_acquisition_change(key, operation)
 
     def _require_session_replacement_allowed(self, alias: str, session: ScpiSession) -> None:
         # Called by base._connect_session while holding the alias's operation

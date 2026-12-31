@@ -70,6 +70,19 @@ Prerequisite: #35 done; #34 done or its gap listed.
    remaining gaps. Until all of the above pass, keep the scoped label and
    `untested`.
 
+## 4. Issue #102: does an N679xA capture survive a sweep change?
+
+Prerequisite: section 0 passes; an N679xA load channel; no DUT connected.
+
+- Complete a short digitizer capture (e.g. 100 points, bus trigger), then,
+  before `FETC:ARR`, send the sweep defaults by raw SCPI (`SENS:SWE:OFFS:POIN 0`,
+  `SENS:SWE:POIN 1024`, `SENS:SWE:TINT 2.048e-05`, `SENS:FUNC:VOLT ON` for the
+  channel) and then fetch. Record the point count and values returned, the
+  operation status and any `SYST:ERR?` entries, in `$RUN/sweep_change_buffer.txt`.
+  Pass for relaxing #102: the fetch returns the original 100 points unchanged
+  and no error is queued. Until then the driver keeps refusing
+  `restore_measurement_defaults()` during a held capture.
+
 ## What I can do afterwards
 
 Hand me the `results/bench_<date>/` logs and I will write the gate/doc changes,
