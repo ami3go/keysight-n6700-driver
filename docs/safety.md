@@ -9,6 +9,15 @@
   accidentally energize a channel while only meaning to program it. Some
   `configure_*` methods can also enable, but only when asked to
   (`output=True`, `input_on=True`); the default is off.
+- Every typed enable follows one set of rules: `enable_output()`,
+  `set_power_outputs()`, `set_load_inputs()`, `set_channel_enabled()`, a
+  channel's `output_on()` / `set_output(True)` and `input_on()` /
+  `set_input(True)`, the `configure_*` methods below and the Robot keywords
+  built on them. They read the SCPI error queue back empty and read the present
+  output state, then enable and verify with `*OPC?` and `OUTP?`. If that fails,
+  an output that was OFF is switched off again and one that was already ON
+  stays ON, and the error says which. With several channels this is decided for
+  each one. Raw SCPI is not covered.
 - `configure_smu_voltage_priority(output=True)` and
   `configure_smu_current_priority(output=True)` enable the output last, after
   reading the SCPI error queue back empty, and verify it with `*OPC?` and

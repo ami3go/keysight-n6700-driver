@@ -132,10 +132,10 @@ def test_unreadable_output_state_is_reported_and_never_energizes(
 def test_failed_output_off_does_not_hide_the_enable_error(
     driver: N6700, monkeypatch: pytest.MonkeyPatch, configure: Configure
 ) -> None:
-    def fail(channels: list[int], enabled: bool, alias: str | None = None) -> None:
+    def fail(channels: list[int], enabled: bool, **_: object) -> None:
         raise DriverOperationUncertainError("enable failed" if enabled else "off failed")
 
-    monkeypatch.setattr(driver, "set_channel_enabled", fail)
+    monkeypatch.setattr(driver, "_switch_channels_verified", fail)
     with pytest.raises(DriverOperationUncertainError, match="enable failed") as caught:
         configure(driver, output=True)
     assert "output may still be ON" in str(caught.value)

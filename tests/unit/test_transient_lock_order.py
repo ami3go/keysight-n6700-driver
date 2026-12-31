@@ -331,7 +331,9 @@ def test_early_output_off_is_repeated_after_the_other_call_switched_it_on() -> N
         while sim.instrument.channels[SOURCE].enabled and time.monotonic() < deadline:
             time.sleep(0.005)
         assert ch.get_output() is False
-        ch.output_on()
+        # Bare: a typed enable is refused while the output-off waits (#130).
+        drv._write("OUTP ON,(@1)", alias="default", operation="test")
+        assert ch.get_output() is True
     _join(other)
     assert other.error is None and other.result.success
     assert ch.get_output() is False
@@ -546,7 +548,9 @@ def test_early_output_off_is_not_the_confirmation(teardown: str) -> None:
     with drv._alias_lock("default"):
         other.start()
         assert _wait_until(lambda: not transport.instrument.channels[SOURCE].enabled)
-        drv.enable_output(SOURCE)
+        # Bare: a typed enable is refused while the output-off waits (#130).
+        drv._write("OUTP ON,(@1)", alias="default", operation="test")
+        assert transport.instrument.channels[SOURCE].enabled is True
     _join(other)
     assert other.error is None
     assert transport.instrument.channels[SOURCE].enabled is False

@@ -144,7 +144,7 @@ class _DriverProtocol(Protocol):
 
     def _discard_earlier_errors(self, operation: str) -> None: ...
 
-    def set_channel_enabled(self, channels: list[int], enabled: bool) -> None: ...
+    def _switch_channels_verified(self, channels: Sequence[int], enabled: bool) -> None: ...
 
     def _begin_digitize(self, channel: int) -> None: ...
 
@@ -500,7 +500,7 @@ class BaseChannel:
 
     def _set_enable_state_verified(self, enabled: bool) -> None:
         """Switch the output or load input and raise unless it reads back as requested."""
-        self._driver.set_channel_enabled([self.channel], enabled)
+        self._driver._switch_channels_verified([self.channel], enabled)
 
     def _configure_then_enable(
         self, program: Callable[[], None], *, enable: bool, verify: bool
@@ -517,42 +517,7 @@ class BaseChannel:
         refused (``LPDS-SAF-030``) and the output is switched off and verified,
         even one that was ON before the call.
         """
-        with self._channel_transaction():
-            try:
-                if enable:
-                    self._refuse_after_output_off()
-                program()
-                if verify or enable:
-                    self._driver.check_errors()
-                # Read after programming: a priority-mode change switches the output off.
-                was_on = enable and self._get_enable_state() is not False
-            except BaseException as primary:
-                self._note_live_output(primary)
-                raise
-            if not enable:
-                return
-            try:
-                # Refused under the client lock if an output-off went out first.
-                with self._driver.refusing_enables():
-                    self._set_enable_state_verified(True)
-                self._driver.check_errors()
-                # An output-off sent right after the enable is still waiting now.
-                self._refuse_after_output_off()
-            except BaseException as primary:
-                if was_on and not self._driver.output_off_waiting():
-                    self._note_live_output(primary)
-                else:
-                    self._switch_off_after_failed_enable(primary)
-                raise
-
-    def _refuse_after_output_off(self) -> None:
-        if self._driver.output_off_waiting():
-            raise DriverInterlockError(
-                f"channel {self.channel} was not left enabled: an emergency output-off "
-                "on this alias went out during the call and waits for it to end",
-                code="LPDS-SAF-030",
-                severity="high",
-            )
+        configure_then_enable([self], program, enable=enable, verify=verify)
 
     def _note_live_output(self, primary: BaseException) -> None:
         """Say on ``primary`` that the output is, or may be, ON; never switches it off."""
@@ -662,6 +627,70 @@ class BaseChannel:
             )
 
 
+def configure_then_enable(
+    channels: Sequence[BaseChannel],
+    program: Callable[[], None],
+    *,
+    enable: bool,
+    verify: bool,
+    leave_live_on: bool = True,
+) -> None:
+    """:meth:`BaseChannel._configure_then_enable` for one or more channels of one alias.
+
+    All channels are enabled with one command. After a failure only those that
+    were OFF before it are switched off again; the error reports each channel.
+    ``leave_live_on=False`` switches off those that were already ON as well.
+    """
+    driver = channels[0]._driver
+
+    def refuse_after_output_off() -> None:
+        if driver.output_off_waiting():
+            numbers = ", ".join(str(item.channel) for item in channels)
+            raise DriverInterlockError(
+                f"channel {numbers} was not left enabled: an emergency output-off "
+                "on this alias went out during the call and waits for it to end",
+                code="LPDS-SAF-030",
+                severity="high",
+            )
+
+    with driver.alias_lock():
+        if enable:
+            # Another thread's capture refuses the enable: say so before any I/O.
+            numbers = ",".join(str(item.channel) for item in channels)
+            driver._require_digitize_access(f"OUTP ON,(@{numbers})")
+        try:
+            if enable:
+                refuse_after_output_off()
+            program()
+            if verify or enable:
+                driver.check_errors()
+            # Read after programming: a priority-mode change switches the output off.
+            were_on = [
+                item for item in channels if enable and item._get_enable_state() is not False
+            ]
+        except BaseException as primary:
+            for item in channels:
+                item._note_live_output(primary)
+            raise
+        if not enable:
+            return
+        try:
+            # Refused under the client lock if an output-off went out first.
+            with driver.refusing_enables():
+                driver._switch_channels_verified([item.channel for item in channels], True)
+            driver.check_errors()
+            # An output-off sent right after the enable is still waiting now.
+            refuse_after_output_off()
+        except BaseException as primary:
+            leave_on = were_on if leave_live_on and not driver.output_off_waiting() else []
+            for item in channels:
+                if item not in leave_on:
+                    item._switch_off_after_failed_enable(primary)
+            for item in leave_on:
+                item._note_live_output(primary)
+            raise
+
+
 class PowerSupplyChannel(_ProfileCodec, BaseChannel):
     """Power supply channel API."""
 
@@ -730,7 +759,17 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         self.set_output(False)
 
     def set_output(self, enabled: bool) -> None:
-        self._write(f"OUTP {format_bool(enabled)},{self._chan}")
+        """Switch the output on or off.
+
+        Switching on first checks the SCPI error queue, whatever the strict
+        error checking says, and reads the output back. If enabling an OFF
+        output fails, it is switched off again; one that was already ON stays
+        ON and the error says so. Switching off is a single ``OUTP OFF``.
+        """
+        if enabled:
+            self._configure_then_enable(lambda: None, enable=True, verify=True)
+        else:
+            self._write(f"OUTP OFF,{self._chan}")
 
     def get_output(self) -> bool:
         return self._query_bool(f"OUTP? {self._chan}")
@@ -3261,15 +3300,6 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def _set_enable_state(self, enabled: bool) -> None:
         self._write_input(enabled)
-
-    def _set_enable_state_verified(self, enabled: bool) -> None:
-        super()._set_enable_state_verified(enabled)
-        # The driver reads back only OUTP, not the simulated load's own input command.
-        if self._is_sim and self.get_input() is not enabled:
-            raise DriverOperationUncertainError(
-                f"channel {self.channel} load input did not switch {format_bool(enabled)}",
-                code="LPDS-STA-020",
-            )
 
     def set_load_mode(self, mode: Literal["cc", "cv", "cr", "cp"]) -> None:
         """Select the load's priority mode.

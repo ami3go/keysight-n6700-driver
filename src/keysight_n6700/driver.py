@@ -49,6 +49,7 @@ from .channel import (
     ElectronicLoadChannel,
     PowerSupplyChannel,
     SMUChannel,
+    configure_then_enable,
     forget_profiles_after,
 )
 from .configuration import ConfigurationMixin
@@ -269,8 +270,8 @@ class _AliasFacade:
     def _discard_earlier_errors(self, operation: str) -> None:
         self._driver._discard_earlier_errors(operation, alias=self._alias)
 
-    def set_channel_enabled(self, channels: list[int], enabled: bool) -> None:
-        self._driver.set_channel_enabled(channels, enabled, alias=self._alias)
+    def _switch_channels_verified(self, channels: Sequence[int], enabled: bool) -> None:
+        self._driver._switch_channels_verified(channels, enabled, alias=self._alias)
 
     def _begin_digitize(self, channel: int) -> None:
         self._driver._begin_digitize(channel, alias=self._alias)
@@ -2639,49 +2640,91 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 code="LPDS-STA-020",
             )
 
-    def set_power_outputs(
-        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    def _switch_channels_verified(
+        self,
+        channels: Sequence[int],
+        enabled: bool,
+        *,
+        alias: str | None = None,
+        operation: str = "set_channel_enabled",
     ) -> None:
+        """Switch sources and loads and read them back; no error-queue check before it."""
         key = self._resolve_alias(alias)
-        unique = sorted(set(channels))
-        for channel_number in unique:
-            self.power_supply(channel_number, alias=key)
-        self._set_outputs_verified(unique, enabled, alias=key, operation="set_power_outputs")
-
-    def set_load_inputs(
-        self, channels: Sequence[int], enabled: bool, alias: str | None = None
-    ) -> None:
-        key = self._resolve_alias(alias)
-        unique = sorted(set(channels))
-        loads = [self.load(channel_number, alias=key) for channel_number in unique]
-        real_channels = [load.channel for load in loads if load.capabilities.model != "SIM_LOAD"]
-        sim_channels = [load.channel for load in loads if load.capabilities.model == "SIM_LOAD"]
-        if real_channels:
-            self._set_outputs_verified(real_channels, enabled, alias=key, operation="set_load_inputs")
-        for channel_number in sim_channels:
-            # Reads SIM:LOAD:INP? back, as OUTP? is read back for the others.
-            self.load(channel_number, alias=key)._set_enable_state_verified(enabled)
-
-    def set_channel_enabled(
-        self, channels: Sequence[int], enabled: bool, alias: str | None = None
-    ) -> None:
-        key = self._resolve_alias(alias)
-        unique = sorted(set(channels))
         regular: list[int] = []
-        simulated_loads: list[int] = []
-        for channel_number in unique:
+        simulated_loads: list[ElectronicLoadChannel] = []
+        for channel_number in sorted(set(channels)):
             item = self.channel(channel_number, alias=key)
             if isinstance(item, ElectronicLoadChannel) and item.capabilities.model == "SIM_LOAD":
-                simulated_loads.append(channel_number)
+                simulated_loads.append(item)
             elif isinstance(item, (PowerSupplyChannel, ElectronicLoadChannel)):
                 regular.append(channel_number)
             else:
                 raise DriverUnsupportedOperationError(f"channel {channel_number} cannot be enabled")
         if regular:
-            self._set_outputs_verified(regular, enabled, alias=key, operation="set_channel_enabled")
-        for channel_number in simulated_loads:
-            # Bare: ElectronicLoadChannel._set_enable_state_verified() reads it back.
-            self.load(channel_number, alias=key)._write_input(enabled)
+            self._set_outputs_verified(regular, enabled, alias=key, operation=operation)
+        for load in simulated_loads:
+            # SIM_LOAD has its own input command, which OUTP? does not read back.
+            load._write_input(enabled)
+            if load.get_input() is not enabled:
+                raise DriverOperationUncertainError(
+                    f"channel {load.channel} load input did not switch {format_bool(enabled)}",
+                    code="LPDS-STA-020",
+                )
+
+    def set_power_outputs(
+        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    ) -> None:
+        """Switch source outputs on or off and read them back.
+
+        Switching on first checks the SCPI error queue, whatever the strict
+        error checking says. If it fails, the outputs that were OFF before are
+        switched off again; those that were ON stay ON and the error says so.
+        Switching off sends ``OUTP OFF`` before anything else.
+        """
+        key = self._resolve_alias(alias)
+        unique = sorted(set(channels))
+        if not unique:
+            raise DriverArgumentValueError("at least one channel is required", code="LPDS-ARG-003")
+        if enabled:
+            self._enable_checked(unique, self.power_supply, alias=key)
+            return
+        for channel_number in unique:
+            self.power_supply(channel_number, alias=key)
+        self._set_outputs_verified(unique, False, alias=key, operation="set_power_outputs")
+
+    def set_load_inputs(
+        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    ) -> None:
+        """Switch load inputs on or off, by the rules of :meth:`set_power_outputs`."""
+        key = self._resolve_alias(alias)
+        unique = sorted(set(channels))
+        if enabled:
+            self._enable_checked(unique, self.load, alias=key)
+            return
+        for channel_number in unique:
+            self.load(channel_number, alias=key)
+        self._switch_channels_verified(unique, False, alias=key, operation="set_load_inputs")
+
+    def set_channel_enabled(
+        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    ) -> None:
+        """Switch sources and loads on or off, by the rules of :meth:`set_power_outputs`."""
+        key = self._resolve_alias(alias)
+        unique = sorted(set(channels))
+        if enabled:
+            self._enable_checked(unique, self.channel, alias=key)
+        else:
+            self._switch_channels_verified(unique, False, alias=key)
+
+    def _enable_checked(
+        self, channels: Sequence[int], resolve: Callable[..., BaseChannel], *, alias: str
+    ) -> None:
+        """Enable ``channels``, looked up with ``resolve``, as one checked sequence."""
+        if not channels:
+            return
+        with self._alias_lock(alias):
+            items = [resolve(channel_number, alias=alias) for channel_number in channels]
+            configure_then_enable(items, lambda: None, enable=True, verify=True)
 
     @capability("source.output.enable", category="source", risk_level="high", mutating=True, may_energize_or_sink_power=True)
     def enable_output(self, channel: int, alias: str | None = None) -> None:

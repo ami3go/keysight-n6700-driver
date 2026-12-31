@@ -184,7 +184,7 @@ def test_only_the_channels_that_were_off_are_switched_off_again(
     _transport(drv).clear_history()
     with pytest.raises(DriverCommandRejectedError) as caught:
         getattr(drv, method)([SOURCE_2, SOURCE], True)
-    assert _switches(drv) == ["OUTP ON,(@1:2)", "OUTP OFF,(@2)"]
+    assert _switches(drv) == ["OUTP ON,(@1,2)", "OUTP OFF,(@2)"]
     assert _enabled(drv, SOURCE) is True
     assert _enabled(drv, SOURCE_2) is False
     assert "channel 1 output is STILL ON" in str(caught.value)
