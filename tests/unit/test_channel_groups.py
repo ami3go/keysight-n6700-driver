@@ -419,3 +419,54 @@ def test_invalid_channel_errors_are_unchanged_without_groups(discover: bool) -> 
                 driver.channel_model(channel)
     finally:
         driver.disconnect()
+
+
+# -- #138: the driver's own refused member output-offs ------------------------------
+
+
+def _grouped_with_load() -> N6700:
+    return _grouped([(1, 2)], "physical", models={1: "N6751A", 2: "N6751A", 3: "N6791A"})
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_grouped_shutdown_leaves_no_error_behind(
+    strict: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    driver = _grouped_with_load()
+    try:
+        driver.set_strict_error_checking(strict)
+        _sim(driver)._push_error(-222, "older error")
+        assert driver.shutdown_all().success
+        assert _sim(driver).errors == []
+        assert "older error" in caplog.text  # drained errors are logged, not lost
+        driver.load(3).set_input(True)
+        assert driver.load(3).get_input() is True
+    finally:
+        driver.disconnect()
+
+
+def test_ungrouped_shutdown_leaves_the_queue_alone_without_strict_checking() -> None:
+    driver = N6700.connect_simulated(models={1: "N6751A", 2: "N6751A"})
+    try:
+        driver.set_strict_error_checking(False)
+        _sim(driver)._push_error(-222, "older error")
+        assert driver.shutdown_all().success
+        assert [code for code, _ in _sim(driver).errors] == [-222]
+    finally:
+        driver.disconnect()
+
+
+def test_unreadable_queue_does_not_fail_a_verified_grouped_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _grouped_with_load()
+    try:
+        driver.set_strict_error_checking(False)
+        sim = _sim(driver)
+        original = sim.execute
+        monkeypatch.setattr(
+            sim, "execute", lambda m: "garbage" if m.startswith("SYST:ERR") else original(m)
+        )
+        assert driver.shutdown_all().success
+    finally:
+        driver.disconnect()
