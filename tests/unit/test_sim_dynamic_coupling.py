@@ -89,7 +89,7 @@ def test_the_protocol_is_recognised_and_static_couplings_are_not_dynamic():
     inst.execute("INIT:ACQ (@2)")
     inst.execute("TRIG:ACQ (@2)")
     assert inst.execute("STAT:OPER:COND? (@2)") == "0"           # legacy bus trigger: complete at once
-    assert inst.execute("FETC:ARR:VOLT? (@2)") == ",".join(["0.0"] * 1)
+    assert inst.execute("FETC:ARR:VOLT? (@2)") == ",".join(["0.0"] * 1024)
 
 
 def test_state_changes_are_reported_in_order_and_unchanged_commands_are_not():

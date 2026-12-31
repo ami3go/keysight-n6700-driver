@@ -186,7 +186,7 @@ class _ChannelState:
     # STAT:OPER:PTR filter (preset 127) and the latched, read-to-clear event register.
     operation_ptr: int = 127
     operation_event: int = 0
-    sweep_points: int = 1
+    sweep_points: int = 1024
     sweep_interval_s: float = 20.48e-6
     measure_voltage_enabled: bool = False
     measure_current_enabled: bool = False
@@ -532,6 +532,11 @@ class SimN6700Instrument:
         st.transient_state = "idle"
         st.abort_polls_left = 0
         st.operation_status &= ~(16 | 64)
+
+    def _reset_instrument(self) -> None:
+        for channel in self.channels:
+            self._reset_channel(channel)
+        self.global_arb_trigger_source = "IMM"
 
     def _reset_channel(self, channel: int) -> None:
         """``*RST`` for one channel."""
@@ -1129,9 +1134,7 @@ class SimN6700Instrument:
             self.errors.clear()
             return None
         if upper == "*RST":
-            for channel in self.channels:
-                self._reset_channel(channel)
-            self.global_arb_trigger_source = "IMM"
+            self._reset_instrument()
             return None
         if upper == "*OPC?":
             return "1"
@@ -1142,6 +1145,7 @@ class SimN6700Instrument:
         if upper == "*ESR?":
             return "0"
         if upper == "*TST?":
+            self._reset_instrument()  # "*TST? also forces an *RST command"
             return '0,"No error"'
         if upper == "*RDT?":
             return ";".join(

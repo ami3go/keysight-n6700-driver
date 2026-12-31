@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+Simulator: `*TST?` now resets the instrument as `*RST` does, and the sweep defaults to 1024 points instead of 1, both as documented in the Programmer's Reference (#139).
+
 An emergency output-off no longer waits for a LIST/ARB configuration (#133). The source and load profile configurations and `configure_digitize_verified()` held the core client lock for all their commands, so `shutdown_all()` or an `OUTP OFF` from another thread went out only after the last one, although `docs/architecture.md` promises that it goes out between two commands. They now hold only the alias lock, which still keeps the commands of two typed calls apart.
 
 Supervision of a running transient no longer ends as `superseded` when nothing stopped the run (#131). Rediscovery, and a transport fault in another thread's call, revoke the channel handles. `supervise_voltage_transient()` took that for an abort by someone else and returned a normal result, with an unbounded profile still running and the output ON. **Behavior change:** it now raises `DriverOperationUncertainError` with the cleanup outcome when the handle is lost, as do the source and load `wait_*_transient_*()` calls, which used to say "aborted or reconfigured". `discover_modules()` is refused with `DriverPreconditionError`, before any I/O, while a source or load transient is armed or running; wait for completion or abort first. `superseded` is still reported after a real abort, re-arm or shutdown.
