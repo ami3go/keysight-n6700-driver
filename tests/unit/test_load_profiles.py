@@ -315,7 +315,7 @@ def test_configuration_failure_returns_every_mode_to_fix(bench, monkeypatch) -> 
     def reject(feature: str) -> None:
         raise DriverOperationUncertainError(f"injected {feature} failure")
 
-    monkeypatch.setattr(load, "_check_profile_errors", reject)
+    monkeypatch.setattr(load, "_check_transient_errors", reject)
     with pytest.raises(DriverOperationUncertainError, match="injected") as caught:
         bench.configure_load_list(LOAD, "cc", [0.5], 0.01, maximum_level=1.0)
 

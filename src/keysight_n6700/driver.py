@@ -289,8 +289,7 @@ class _AliasFacade:
         return self._driver._query_binary_scpi(command, max_bytes=max_bytes, alias=self._alias)
 
     def _channel_supports_digitizing(self, channel: int) -> bool:
-        caps = self._driver._discovery.get(self._alias, _AliasDiscovery()).capabilities.get(channel)
-        return bool(caps and caps.supports_digitizing)
+        return self._driver._channel_supports_digitizing(channel, alias=self._alias)
 
     def _addressable_channels(self, count: int) -> list[int]:
         return self._driver._addressable_channels(count, alias=self._alias)

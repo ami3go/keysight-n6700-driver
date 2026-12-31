@@ -76,7 +76,9 @@ class _GatedLock:
 
 
 def _bench() -> N6700:
-    drv = N6700.connect_simulated(models={SOURCE: "N6762A", LOAD: "N6791A"}, mainframe_model="N6705C")
+    drv = N6700.connect_simulated(
+        models={SOURCE: "N6762A", LOAD: "N6791A"}, mainframe_model="N6705C"
+    )
     sim_load = drv._session(None).transport.instrument.channels[LOAD]  # type: ignore[attr-defined]
     sim_load.current_range, sim_load.voltage_range = 20.4, 61.2
     return drv
@@ -134,7 +136,9 @@ def _operation(drv: N6700, channel: int, name: str, token: Any) -> Callable[[], 
 
 # (channel, operation, state to prepare, which acquisition of the lock to stop at)
 _OPERATIONS = [
-    pytest.param(channel, name, until, entry, id=f"{'source' if channel == SOURCE else 'load'}-{name}")
+    pytest.param(
+        channel, name, until, entry, id=f"{'source' if channel == SOURCE else 'load'}-{name}"
+    )
     for channel, name, until, entry in [
         (SOURCE, "configure", "configure", 1),
         (SOURCE, "trigger_source", "arm", 1),
@@ -161,8 +165,7 @@ class _Paused:
     def __init__(self, drv: N6700, channel: int, name: str, until: str, entry: int = 1) -> None:
         token = _prepare(drv, channel, until)
         self.gate = _GatedLock(entry)
-        lock_name = "_transient_lock" if channel == SOURCE else "_profile_lock"
-        setattr(drv.channel(channel), lock_name, self.gate)
+        drv.channel(channel)._transient_lock = self.gate
         self.worker = _Worker(_operation(drv, channel, name, token))
         self.gate.owner = self.worker
         self.worker.start()
@@ -251,9 +254,7 @@ def test_transient_call_and_fault_seen_on_another_channel_do_not_deadlock(channe
     neighbour = drv.channel(LOAD if channel == SOURCE else SOURCE)
     paused = _Paused(drv, channel, "arm", "arm")
     drv._session(None).transport.invalidate()  # type: ignore[attr-defined]
-    other = paused.race(
-        neighbour.measure_voltage, drv.channel(channel), "_invalidate_discovery"
-    )
+    other = paused.race(neighbour.measure_voltage, drv.channel(channel), "_invalidate_discovery")
     assert isinstance(paused.worker.error, DriverError)
     assert isinstance(other.error, DriverError)
     with pytest.raises(DriverOperationUncertainError, match="LPDS-SAF-010"):
@@ -269,7 +270,7 @@ def test_shutdown_all_never_waits_for_the_channel_lock(channel: int) -> None:
     drv = _bench()
     _prepare(drv, channel, "trigger")
     gate = _GatedLock()
-    setattr(drv.channel(channel), "_transient_lock" if channel == SOURCE else "_profile_lock", gate)
+    drv.channel(channel)._transient_lock = gate
 
     def hold() -> None:
         with gate:
@@ -494,7 +495,9 @@ def test_teardown_refused_by_a_live_capture_sends_no_output_off(teardown: str) -
         other.start()
         other.join(_BLOCKED_S)
     _join(other)
-    expected = DriverOperationUncertainError if teardown == "disconnect_all" else DriverResourceBusyError
+    expected = (
+        DriverOperationUncertainError if teardown == "disconnect_all" else DriverResourceBusyError
+    )
     assert isinstance(other.error, expected)
     assert _offs(transport) == []
     assert transport.instrument.channels[SOURCE].enabled is True

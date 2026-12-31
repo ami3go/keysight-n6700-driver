@@ -569,12 +569,10 @@ class BaseInstrument:
         action: Callable[[ScpiSession], _T],
         *,
         alias: str | None = None,
-        timeout_s: float | None = None,
         required_states: frozenset[SessionState] = frozenset(
             {SessionState.CONNECTED, SessionState.CONFIGURED}
         ),
     ) -> _T:
-        del timeout_s
         key = self._resolve_alias(alias)
         entry = self._entry(key)
         with entry.lock:
