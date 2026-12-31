@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -59,6 +60,7 @@ from .exceptions import (
     DriverDeviceBusyError,
     DriverError,
     DriverIdentityError,
+    DriverInterlockError,
     DriverMalformedResponseError,
     DriverOperationUncertainError,
     DriverPreconditionError,
@@ -164,6 +166,12 @@ class _AliasFacade:
         # Unlike operation_lock() this needs no live session, so a stale handle
         # still reports its own error (stale token, superseded wait).
         return self._driver._alias_lock(self._alias)
+
+    def output_off_waiting(self) -> bool:
+        return self._driver._output_off_waiting(self._alias)
+
+    def refusing_enables(self) -> AbstractContextManager[None]:
+        return self._driver._refusing_enables(self._alias)
 
     def _measure_power(self, channel: int) -> PowerMeasurement:
         return self._driver._measure_power(channel, alias=self._alias)
@@ -275,6 +283,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._raw_scpi_guard: ConfirmationGuard | None = None
         self._last_shutdown: dict[str, ShutdownResult] = {}
         self._digitize_leases = AcquisitionCoordinator()
+        # Per alias: output-offs sent early that still wait for the alias lock.
+        # Changed and read under the core client lock (and _registry_lock).
+        self._output_offs_waiting: dict[str, int] = {}
+        self._enable_refusal = threading.local()
         self._apply_configuration()
 
     def _apply_configuration(self) -> None:
@@ -523,23 +535,85 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         lock, innermost in the lock order, so it goes out between two commands
         of the holder. It proves nothing: the holder may still switch an output
         on, so the caller repeats and verifies the output-off under the lock.
-        Yields the error if ``switch_off`` failed.
+        ``switch_off`` returns ``False`` if it sent nothing. Yields the error if
+        ``switch_off`` failed.
+
+        Until this thread holds the alias, the output-off counts as waiting:
+        an enable inside :meth:`_refusing_enables` is refused. It is counted
+        under the same client lock that sends it, so such an enable either goes
+        out before the output-off or sees it.
         """
         failure: Exception | None = None
+        waiting = False
         lock = self._alias_lock(key)
         if not lock.acquire(blocking=False):
             entry = self._aliases.get(key)
             if entry is not None:
-                try:
-                    switch_off(entry.session, entry.io_timeout_s)
-                except Exception as exc:
-                    failure = exc
-                    _log.warning("early output-off on busy alias %r failed: %s", key, exc)
-            lock.acquire()
+                with entry.session.client.operation_lock():
+                    try:
+                        waiting = switch_off(entry.session, entry.io_timeout_s) is not False
+                    except Exception as exc:
+                        failure, waiting = exc, True  # part of it may have gone out
+                        _log.warning("early output-off on busy alias %r failed: %s", key, exc)
+                    if waiting:
+                        self._count_output_off_waiting(key, 1)
+            try:
+                lock.acquire()
+            finally:
+                if waiting:
+                    self._count_output_off_waiting(key, -1)
         try:
             yield failure
         finally:
             lock.release()
+
+    def _count_output_off_waiting(self, key: str, delta: int) -> None:
+        with self._registry_lock:
+            count = self._output_offs_waiting.get(key, 0) + delta
+            if count:
+                self._output_offs_waiting[key] = count
+            else:
+                self._output_offs_waiting.pop(key, None)
+
+    def _output_off_waiting(self, alias: str | None = None) -> bool:
+        """Whether an output-off went out early on the alias and waits for its lock.
+
+        While the caller holds the alias lock this cannot become false.
+        """
+        key = self._resolve_alias(alias)
+        with self._registry_lock:
+            return key in self._output_offs_waiting
+
+    @contextmanager
+    def _refusing_enables(self, alias: str | None = None) -> Iterator[None]:
+        """Refuse this thread's checked writes, except output-offs, after an early output-off.
+
+        The check runs under the client lock, just before the write.
+        """
+        key = self._resolve_alias(alias)
+        keys: set[str] | None = getattr(self._enable_refusal, "keys", None)
+        if keys is None:
+            keys = self._enable_refusal.keys = set()
+        added = key not in keys
+        keys.add(key)
+        try:
+            yield
+        finally:
+            if added:
+                keys.discard(key)
+
+    def _refuse_write_after_output_off(self, key: str, command: str) -> None:
+        if key not in getattr(self._enable_refusal, "keys", ()):
+            return
+        if self._digitize_leases.is_only_output_off(command):
+            return
+        if self._output_off_waiting(key):
+            raise DriverInterlockError(
+                f"{command!r} was not sent: an output-off on alias {key!r} went out while "
+                "this call held the alias and has not finished",
+                code="LPDS-SAF-030",
+                severity="high",
+            )
 
     @contextmanager
     def _teardown_lock(self, key: str) -> Iterator[Exception | None]:
@@ -551,9 +625,11 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         the alias lock, which keeps them out from then on.
         """
 
-        def switch_off(session: ScpiSession, timeout_s: float | None) -> None:
+        def switch_off(session: ScpiSession, timeout_s: float | None) -> bool:
             if self._auto_shutdown_on_disconnect and self._digitize_leases.announce_close(key):
                 self._write_all_outputs_off(session, timeout_s)
+                return True
+            return False
 
         try:
             with self._alias_lock_output_off_first(key, switch_off) as failure:
@@ -939,6 +1015,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
         def action(session: ScpiSession) -> None:
             with self._digitize_leases.command(key, command), session.client.operation_lock():
+                self._refuse_write_after_output_off(key, command)
                 session.client.write(command, timeout_s=timeout)
                 if not strict:
                     return
