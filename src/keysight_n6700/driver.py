@@ -230,6 +230,45 @@ def _connection_info_dict(info: ConnectionInfo) -> dict[str, Any]:
     }
 
 
+_RESERVED_SETTINGS = (
+    # (section, key, packaged default): accepted so that saved files keep loading, never acted on.
+    ("retry", "automatic_retry", False),
+    ("simulation", "enabled", False),
+)
+
+
+def _normalize_manufacturer(name: str) -> str:
+    return " ".join(name.upper().split())
+
+
+def _accepted_manufacturers(configured: Any) -> frozenset[str]:
+    """The configured manufacturers that the driver supports; the list can only narrow the check."""
+    names = {_normalize_manufacturer(str(name)) for name in configured}
+    ignored = sorted(names - SUPPORTED_MANUFACTURERS)
+    if ignored:
+        _log.warning(
+            "settings.device.supported_manufacturers: ignoring %s; the list can only narrow the "
+            "built-in identity check to %s",
+            ignored,
+            sorted(SUPPORTED_MANUFACTURERS),
+        )
+    return frozenset(names & SUPPORTED_MANUFACTURERS)
+
+
+def _warn_reserved_settings(settings: Mapping[str, Any]) -> None:
+    """Log one WARNING naming every reserved setting the configuration changes."""
+    changed = [
+        f"settings.{section}.{key}={settings.get(section, {}).get(key)!r}"
+        for section, key, default in _RESERVED_SETTINGS
+        if settings.get(section, {}).get(key, default) != default
+    ]
+    if changed:
+        _log.warning(
+            "driver configuration sets %s: reserved, not implemented; the setting has no effect",
+            ", ".join(changed),
+        )
+
+
 def _refuse_scpi_error_identity(identity: Mapping[str, str]) -> None:
     """Report an ``*IDN?`` answered with a SCPI error tuple as that error, never as an identity.
 
@@ -280,6 +319,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         self._auto_shutdown_on_disconnect = True
         self._strict_error_checking = True
         self._default_timeout_s: float | None = None
+        self._default_connection_type = "visa"
+        self._default_port: Any = 5025
+        self._discover_on_connect = True
+        self._accepted_manufacturers: frozenset[str] = frozenset(SUPPORTED_MANUFACTURERS)
         self._raw_scpi_guard: ConfirmationGuard | None = None
         self._last_shutdown: dict[str, ShutdownResult] = {}
         self._digitize_leases = AcquisitionCoordinator()
@@ -308,6 +351,14 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             # a missing or empty value clears a previously configured path.
             path = settings["logging"]["audit_log_path"]
             self.audit_log_path = Path(path) if path else None
+        # Defaults for connect() arguments the caller does not pass (#104).
+        self._default_connection_type = str(settings["transport"]["connection_type"])
+        self._default_port = settings["transport"]["port"]
+        self._discover_on_connect = bool(settings["device"]["discover_modules_on_connect"])
+        self._accepted_manufacturers = _accepted_manufacturers(
+            settings["device"]["supported_manufacturers"]
+        )
+        _warn_reserved_settings(settings)
 
     def _begin_digitize(self, channel: int, alias: str | None = None) -> None:
         key = self._resolve_alias(alias)
@@ -534,9 +585,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     def _validate_identity(self, identity: Mapping[str, str]) -> None:
         _refuse_scpi_error_identity(identity)
         manufacturer = " ".join(identity["manufacturer"].upper().split())
-        if manufacturer not in SUPPORTED_MANUFACTURERS:
+        if manufacturer not in self._accepted_manufacturers:
             raise DriverCommandRejectedError(
-                f"unsupported manufacturer in *IDN? response: {identity['manufacturer']!r}",
+                f"unsupported manufacturer in *IDN? response: {identity['manufacturer']!r}"
+                f" (accepted: {sorted(self._accepted_manufacturers)})",
                 code="LPDS-DEV-005",
             )
 
@@ -744,9 +796,16 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             alias: named session. Defaults to ``"default"``.
             timeout_s: communication timeout for this session.
             connection_type: one of ``visa``, ``usb``, ``ethernet``/``socket``,
-                ``simulated``. Defaults to ``visa``.
-            port: TCP port for ``ethernet``. Defaults to 5025.
-            discover: run module discovery after connecting. Defaults to ``True``.
+                ``simulated``. Defaults to ``settings.transport.connection_type``
+                of the driver configuration (packaged default ``visa``). When
+                that default selects the simulator, a WARNING is logged, and a
+                ``resource`` is refused: pass ``connection_type`` explicitly.
+            port: TCP port for ``ethernet``. Defaults to
+                ``settings.transport.port`` (packaged default 5025).
+            discover: run module discovery after connecting. Defaults to
+                ``settings.device.discover_modules_on_connect`` (packaged
+                default ``True``). Without it, discovery runs on the first
+                :meth:`channel` access.
             reset_on_connect: send ``*RST`` after opening. Defaults to ``False``.
             clear_errors_on_connect: drain the error queue after opening. Defaults to ``False``.
             replace: allow replacing an existing session with the same alias.
@@ -781,9 +840,16 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             The connection-state dict, see :meth:`get_connection_state`.
         """
         key = self._key(alias)
-        connection_type = str(options.pop("connection_type", "visa")).strip().lower().replace("-", "_")
-        port = options.pop("port", 5025)
-        discover = bool(options.pop("discover", True))
+        # A call-time argument wins over the configuration (#104).
+        type_from_configuration = "connection_type" not in options
+        connection_type = (
+            str(options.pop("connection_type", self._default_connection_type))
+            .strip()
+            .lower()
+            .replace("-", "_")
+        )
+        port = options.pop("port", self._default_port)
+        discover = bool(options.pop("discover", self._discover_on_connect))
         reset_on_connect = bool(options.pop("reset_on_connect", False))
         clear_errors_on_connect = bool(options.pop("clear_errors_on_connect", False))
         replace_existing = bool(options.pop("replace", False))
@@ -800,6 +866,20 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             )
         if options:
             raise DriverArgumentValueError(f"unknown connect() options: {sorted(options)}")
+        if type_from_configuration and connection_type in {"sim", "simulation", "simulated"}:
+            # The configuration must never swap real hardware for the simulator silently.
+            if resource:
+                raise DriverArgumentValueError(
+                    "the configuration selects the simulator (settings.transport.connection_type="
+                    f"{self._default_connection_type!r}) but connect() was given the resource "
+                    f"{resource!r}; pass connection_type explicitly"
+                )
+            _log.warning(
+                "connect(%r): settings.transport.connection_type=%r in the driver configuration "
+                "selects the simulator; no instrument is connected",
+                key,
+                self._default_connection_type,
+            )
         effective_timeout = timeout_s if timeout_s is not None else self._default_timeout_s
 
         def prepare() -> _PreparedSession:

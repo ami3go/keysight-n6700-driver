@@ -27,14 +27,16 @@
             "connection_type": {
               "type": "string",
               "enum": ["visa", "usb", "ethernet", "socket", "simulated"],
-              "default": "visa"
+              "default": "visa",
+              "description": "connection_type that connect() uses when the call does not pass one. An explicit argument always wins. 'simulated' logs a WARNING on every such connect() and refuses a resource argument, so it never replaces real hardware silently."
             },
             "port": {
               "type": "integer",
               "minimum": 1,
               "maximum": 65535,
               "default": 5025,
-              "x-lpds-unit": "port"
+              "x-lpds-unit": "port",
+              "description": "TCP port that connect() uses for ethernet/socket when the call does not pass one. An explicit argument always wins."
             }
           }
         },
@@ -54,7 +56,12 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "automatic_retry": { "type": "boolean", "default": false }
+            "automatic_retry": {
+              "type": "boolean",
+              "default": false,
+              "x-lpds-reserved": true,
+              "description": "reserved, not implemented: the driver never re-sends a command automatically. Accepted so that existing files load; a value other than false logs a WARNING and has no effect."
+            }
           }
         },
         "logging": {
@@ -72,7 +79,12 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean", "default": false }
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "x-lpds-reserved": true,
+              "description": "reserved, not implemented: never selects the simulator (use transport.connection_type or connect(connection_type='simulated')). Accepted so that existing files load; a value other than false logs a WARNING and has no effect."
+            }
           }
         },
         "safety": {
@@ -94,9 +106,14 @@
             "supported_manufacturers": {
               "type": "array",
               "items": { "type": "string" },
-              "default": ["KEYSIGHT TECHNOLOGIES", "AGILENT TECHNOLOGIES", "HEWLETT-PACKARD"]
+              "default": ["KEYSIGHT TECHNOLOGIES", "AGILENT TECHNOLOGIES", "HEWLETT-PACKARD"],
+              "description": "*IDN? manufacturers accepted on connect, compared case-insensitively with whitespace collapsed. Can only narrow the default list: other names are ignored with a WARNING. An empty list refuses every instrument."
             },
-            "discover_modules_on_connect": { "type": "boolean", "default": true }
+            "discover_modules_on_connect": {
+              "type": "boolean",
+              "default": true,
+              "description": "Run discover_modules() during connect() when the call does not pass discover. When false, discovery runs on the first channel() access."
+            }
           }
         }
       }

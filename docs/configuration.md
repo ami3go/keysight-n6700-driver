@@ -67,7 +67,8 @@ for one is documented.
 Each time a configuration is applied (`import_driver_configuration(...,
 apply=True)`, `load_driver_configuration(..., apply=True)` or
 `reset_driver_configuration()`), the driver recomputes its session timeout,
-shutdown on disconnect, strict error checking and audit log path from the
+shutdown on disconnect, strict error checking, audit log path, connect()
+defaults (connection type, port, discovery) and accepted manufacturers from the
 configuration document:
 
 - A setting the document omits takes the packaged default, not the value that
@@ -86,13 +87,41 @@ configuration document:
 
 | Path | Meaning |
 |---|---|
-| `settings.transport.connection_type` | `visa` / `usb` / `ethernet` / `socket` / `simulated` |
-| `settings.transport.port` | raw-TCP port, default 5025 |
+| `settings.transport.connection_type` | `visa` / `usb` / `ethernet` / `socket` / `simulated`: the `connection_type` that `connect()` uses when the call does not pass one (default `visa`). See [Connect defaults](#connect-defaults) |
+| `settings.transport.port` | the raw-TCP `port` that `connect()` uses for `ethernet`/`socket` when the call does not pass one (default 5025) |
 | `settings.timeouts.communication_timeout_s` | default session timeout |
+| `settings.retry.automatic_retry` | **reserved, not implemented.** The driver never re-sends a command by itself. Accepted so that existing files load; `true` logs a WARNING and has no effect |
+| `settings.simulation.enabled` | **reserved, not implemented.** Never selects the simulator; use `transport.connection_type` or `connect(connection_type="simulated")`. Accepted so that existing files load; `true` logs a WARNING and has no effect |
 | `settings.safety.auto_shutdown_on_disconnect` | best-effort shutdown before disconnect |
 | `settings.safety.strict_error_checking` | default `true`: read the SCPI error queue after every typed write and raise `DriverCommandRejectedError` if it holds an error. `false` skips that check only; the digitizer lease applies either way. See [Safety](safety.md) |
-| `settings.device.supported_manufacturers` | accepted `*IDN?` manufacturer strings |
-| `settings.device.discover_modules_on_connect` | run `discover_modules()` automatically |
+| `settings.device.supported_manufacturers` | `*IDN?` manufacturers accepted on connect (default `KEYSIGHT TECHNOLOGIES`, `AGILENT TECHNOLOGIES`, `HEWLETT-PACKARD`). Compared case-insensitively with whitespace collapsed. The list can only narrow that default: any other name is ignored with a WARNING when the configuration is applied. An empty list refuses every instrument. A refused identity raises `DriverCommandRejectedError` (`LPDS-DEV-005`) |
+| `settings.device.discover_modules_on_connect` | the `discover` that `connect()` uses when the call does not pass one (default `true`). With `false`, `connect()` does not run `discover_modules()`; it runs on the first `channel()`/`power_supply()`/`smu()`/`load()` access instead, and `channels` is empty until then |
+
+### Connect defaults
+
+`connect()` arguments follow the precedence above: a `connection_type`,
+`port` or `discover` passed to the call always wins; otherwise the configured
+value is used. The class constructors `connect_visa()`, `connect_usb()`,
+`connect_ethernet()` and `connect_simulated()` build a driver with the
+packaged default and pass their transport explicitly, and the Robot Framework
+`Connect To N6700...` keywords pass `connection_type`, `port` and `discover`
+explicitly, so neither is affected by these settings.
+
+The configuration never swaps real hardware for the simulator silently. When
+`connect()` takes `simulated` from `settings.transport.connection_type`, it
+logs a WARNING on every such connect, and it refuses a `resource` argument with
+`DriverArgumentValueError`, since a resource names real hardware: pass
+`connection_type` explicitly to connect it.
+
+### Reserved settings
+
+`settings.retry.automatic_retry` and `settings.simulation.enabled` are kept in
+the schema (marked `"x-lpds-reserved": true`) so that saved configuration files
+still validate and load. Their meaning is not implemented: automatic re-sending
+of commands to a power system and switching to the simulator are not things a
+configuration file should do implicitly. Applying a configuration that sets
+either to a value other than `false` logs one WARNING naming them; nothing else
+happens.
 
 `settings.logging.audit_log_path` is annotated `x-lpds-sensitive: false` since
 it is a path, not a secret; nothing in this schema currently carries a secret.
