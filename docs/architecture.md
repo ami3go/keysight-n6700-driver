@@ -7,7 +7,10 @@ adapters/robotframework/   Robot Framework keyword library (optional, thin)
 src/keysight_n6700/
   driver.py          N6700 — the one public driver class
   base.py            BaseInstrument — LPDS-003 session lifecycle/state machine
-  channel.py          typed per-channel API (power supply / SMU / load)
+  channel.py          import point of the typed per-channel API; its parts:
+    channel_base.py     BaseChannel, profile codec, checked enable
+    source_channel.py   PowerSupplyChannel, SMUChannel
+    load_channel.py     ElectronicLoadChannel, load profiles
   module_capabilities.py   module-family classification
   capability_model.py      LPDS-013 capability discovery (@capability decorator)
   configuration.py         LPDS-014 configuration model
@@ -31,7 +34,7 @@ scpi_driver_core          Transport (VISA/TCP/simulated) + ScpiClient + ScpiSess
   manufacturer acceptance, and implements every public method — both the
   LPDS-002 canonical names (`set_dc_voltage`, `enable_output`, ...) and the
   richer typed accessors (`power_supply(channel)`, `smu(channel)`, ...).
-- **`channel.py`** holds per-module-type command construction
+- **`channel.py`** and the modules it re-exports hold per-module-type command construction
   (`PowerSupplyChannel`, `SMUChannel`, `ElectronicLoadChannel`). It talks to
   the driver only through a small `_DriverProtocol` (`query_scpi`/
   `write_scpi`/...), so it never depends on session/alias plumbing directly.
