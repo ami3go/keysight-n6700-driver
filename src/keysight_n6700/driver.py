@@ -208,7 +208,7 @@ class _OutputSet:
 class _AliasDiscovery:
     channel_count: int = 0
     # SYST:GRO:CAT? once per session: a group change only takes effect after
-    # a reboot, which ends the session. ``None`` until read.
+    # a reboot, which ends the session; reconnect() drops this. ``None`` until read.
     groups: ChannelGroups | None = None
     capabilities: dict[int, ChannelCapabilities] = field(default_factory=dict)
     channels: dict[int, BaseChannel] = field(default_factory=dict)
@@ -664,9 +664,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         return TransportBuild(InstrumentedTransport(transport, tracer), tracer)
 
     def _on_disconnected(self, alias: str) -> None:
-        # Called under the alias lock, always and only once the alias is
-        # unpublished. A refused disconnect must keep the discovery: the owner of
-        # the capture that refused it needs a channel handle to fetch or abort.
+        # Called under the alias lock, once the alias is unpublished or, for a
+        # reconnect, before its session is closed. A refused disconnect or
+        # reconnect must keep the discovery: the owner of the capture that
+        # refused it needs a channel handle to fetch or abort.
         discovery = self._discovery.pop(alias, None)
         if discovery is not None:
             for previous_channel in discovery.channels.values():
@@ -1147,7 +1148,24 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         return _connection_info_dict(self._connection_info(alias=alias, refresh=refresh))
 
     def reconnect(self, alias: str | None = None) -> dict[str, Any]:
-        return _connection_info_dict(self._reconnect_info(alias))
+        """Close and reopen the session, for example after a reboot or a transport fault.
+
+        Nothing read or configured before is kept: channel handles become stale
+        and the modules, channel groups and LIST/ARB profiles are read or must
+        be configured again. Get new handles from the driver afterwards.
+        No output is switched and nothing is reset, so an output that was ON,
+        or a transient that was running, may still be.
+
+        Refused with ``DriverResourceBusyError`` while a digitizer capture is
+        held on a working session: fetch or abort it first.
+        """
+        key = self._resolve_alias(alias)
+        self._entry(key)
+        with self._alias_lock(key):
+            self._reconcile_terminal_transport_lease(key)
+            self._recover_abandoned_digitize(key, "reconnect")
+            self._digitize_leases.require_idle(key, "reconnect")
+            return _connection_info_dict(self._reconnect_info(key))
 
     def _write(self, command: str, *, alias: str | None, operation: str) -> None:
         key = self._resolve_alias(alias)

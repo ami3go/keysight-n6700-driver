@@ -106,6 +106,10 @@
   Whether an N679xA keeps a completed, unfetched buffer across a sweep change
   is not documented and has not been bench-checked, so the restore is refused
   to be safe (#102); reading the sweep settings stays allowed.
+- `reconnect()` switches no output and resets nothing: whatever was ON or running
+  may still be. It drops all channel handles and everything cached about the
+  instrument, so check the state and configure profiles again afterwards. It is
+  refused while a digitizer capture is held on a working session.
 - `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
   error queue. Errors queued earlier are logged, and do not make a shutdown with
   outputs read back OFF fail; an abort the instrument rejects does.

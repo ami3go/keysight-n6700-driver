@@ -739,6 +739,8 @@ class BaseInstrument:
         with self._alias_lock(key):
             entry = self._entry(key)  # under the lock: never reopen a replaced session
             self._set_state(key, SessionState.RECOVERING)
+            # The instrument may have been rebooted or power-cycled meanwhile.
+            self._on_disconnected(key)
             try:
                 with translated(operation="reconnect"):
                     with suppress(Exception):
