@@ -173,9 +173,9 @@ def test_grouped_shutdown_turns_off_and_verifies_every_output(count_mode: str) -
     try:
         driver.write_scpi("OUTP ON,(@1,3)")
         assert all(state.enabled for state in sim.channels.values())
-        observer.events.clear()
+        start = len(_tx(observer))
         result = driver.shutdown_all()
-        sent = _tx(observer)
+        sent = _tx(observer)[start:]
         assert not any(state.enabled for state in sim.channels.values())
         assert result.success is True
         assert [item.channel for item in result.results] == [1, 2, 3, 4]
@@ -264,11 +264,11 @@ def test_shutdown_falls_back_to_every_counted_channel_without_a_catalog() -> Non
     sim.execute = no_catalog
     try:
         driver.write_scpi("OUTP ON,(@1)")
-        observer.events.clear()
+        start = len(_tx(observer))
         result = driver.shutdown_all()
         assert result.success is True
-        assert "OUTP OFF,(@1:4)" in _tx(observer)
-        assert "OUTP? (@1:4)" in _tx(observer)
+        assert "OUTP OFF,(@1:4)" in _tx(observer)[start:]
+        assert "OUTP? (@1:4)" in _tx(observer)[start:]
         assert sim.channels[1].enabled is False
     finally:
         sim.execute = original
@@ -281,9 +281,9 @@ def test_ungrouped_shutdown_sends_and_returns_what_it_did_before() -> None:
     driver = N6700.connect_simulated(protocol_trace=observer)
     try:
         driver.write_scpi("OUTP ON,(@1,4)")
-        observer.events.clear()
-        result = driver._shutdown_session("default", driver._session())
-        sent = _tx(observer)
+        start = len(_tx(observer))
+        result = driver._shutdown_session("default", driver._session(None))
+        sent = _tx(observer)[start:]
         # The one addition is the group catalog query; the output commands are unchanged.
         assert sent == [
             "SYST:CHAN:COUN?",
@@ -344,9 +344,9 @@ def test_arb_hil_preflight_reads_only_addressable_outputs() -> None:
     observer = RecordingTraceObserver()
     driver = _grouped([(1, 2), (3, 4)], "groups", protocol_trace=observer)
     try:
-        observer.events.clear()
+        start = len(_tx(observer))
         _preflight_outputs(driver, SimpleNamespace(channel=1))
-        queries = [command for command in _tx(observer) if command.startswith("OUTP?")]
+        queries = [command for command in _tx(observer)[start:] if command.startswith("OUTP?")]
         assert queries == ["OUTP? (@1)", "OUTP? (@3)"]
         assert _sim(driver).errors == []
     finally:
@@ -362,9 +362,9 @@ def test_digitize_memory_check_visits_group_masters_only() -> None:
         load = driver.load(3)
         assert isinstance(load, ElectronicLoadChannel)
         driver.write_scpi("SENS:FUNC:VOLT ON,(@1)")
-        observer.events.clear()
+        start = len(_tx(observer))
         load._verify_digitize_shared_memory()
-        sent = _tx(observer)
+        sent = _tx(observer)[start:]
         assert "SENS:FUNC:VOLT? (@1)" in sent
         assert not [command for command in sent if "(@2)" in command]
         assert _sim(driver).errors == []
@@ -372,3 +372,14 @@ def test_digitize_memory_check_visits_group_masters_only() -> None:
         driver.set_auto_shutdown_on_disconnect(False)
         driver.disconnect()
 
+
+
+@pytest.mark.parametrize("discover", [False, True])
+def test_invalid_channel_errors_are_unchanged_without_groups(discover: bool) -> None:
+    driver = N6700.connect_simulated(models={1: "N6751A", 2: "N6751A"}, discover=discover)
+    try:
+        for channel in (0, 3, 5):
+            with pytest.raises(DriverArgumentValueError, match=f"invalid channel {channel}; installed count is 2"):
+                driver.channel_model(channel)
+    finally:
+        driver.disconnect()

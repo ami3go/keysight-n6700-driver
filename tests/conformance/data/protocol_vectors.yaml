@@ -57,6 +57,13 @@ vectors:
     expected_outbound: { operation: query, command: "SYST:CHAN:COUN?" }
     expected_return: { type: int, equals: 4 }
 
+  - id: channel-groups
+    method: channel_groups
+    arguments: {}
+    preconditions: [connected]
+    expected_outbound: { operation: query, command: "SYST:GRO:CAT?" }
+    expected_return: { type: dict }
+
   - id: set-dc-voltage
     method: set_dc_voltage
     arguments: { value: 5.0, channel: 1 }

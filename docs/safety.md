@@ -95,6 +95,33 @@
 - `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
   error queue. Errors queued earlier are logged, and do not make a shutdown with
   outputs read back OFF fail; an abort the instrument rejects does.
+- Paralleled output groups (`SYST:GRO:DEF`, #73). The shutdown behind
+  `shutdown_all()`, `safe_shutdown()` and the shutdown on disconnect reads the
+  channel set from `SYST:GRO:CAT?` and `SYST:CHAN:COUN?` on every run, so it does
+  not rely on a cached discovery. It switches off and reads back each
+  addressable output: each group through its lowest channel (the master), as the
+  N6705 Programmer's Reference documents, and every channel `1..count` the
+  catalog does not mention on its own. Ungrouped, the commands are the same as
+  before (`OUTP OFF,(@1:N)`, `OUTP? (@1:N)`), with one `SYST:GRO:CAT?` query
+  before them. The result lists every physical channel; a member reports its
+  master's readback, because the instrument refuses `OUTP?` to a member (+312).
+  What the manuals leave open, and how the driver plays it safe:
+  - Whether `SYST:CHAN:COUN?` counts physical channels or groups once outputs
+    are grouped. The driver uses the union of the catalog and `1..count`, so it
+    gets the same set either way.
+  - Whether `SYST:GRO:CAT?` reports a group that is defined but not yet in
+    effect (a group takes effect only after a reboot). Such a "member" would
+    still be an independent output, so the shutdown also sends `OUTP OFF` to each
+    member on its own. With the group in effect the instrument refuses that with
+    +312 and changes nothing (its master is already off); these +312 errors are
+    then in the error queue, and `shutdown_all()` logs them as it logs other
+    queued errors.
+  - Whether a mainframe with N678xA SMUs answers `SYST:GRO:CAT?` (grouping does
+    not apply to N678xA). If the query fails or its reply cannot be parsed, the
+    shutdown falls back to the old `OUTP OFF,(@1:count)` and logs a WARNING; a
+    query that times out delays the shutdown by the I/O timeout.
+  None of this has been confirmed on a grouped mainframe yet
+  (`docs/BENCH_RUNBOOK_BACKLOG.md` section 5).
 - Electronic-load SCPI commands are refused for a real module unless its
   model matches `keysight_n6700.module_capabilities.LOAD_PREFIXES`
   (currently `N679x` — N6791A/N6792A, per the official Keysight

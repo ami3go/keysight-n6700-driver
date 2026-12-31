@@ -160,6 +160,8 @@ class _DriverProtocol(Protocol):
 
     def _channel_supports_digitizing(self, channel: int) -> bool: ...
 
+    def _addressable_channels(self, count: int) -> list[int]: ...
+
 
 # Hard ceiling on one supervised run; a longer soak must be restarted by its owner.
 SUPERVISED_MAXIMUM_RUNTIME_S = 3600.0
@@ -4487,7 +4489,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverMalformedResponseError("unexpected digitizer mainframe channel count")
         total = 0
         active = 0
-        for channel in range(1, count + 1):
+        # Group members (SYST:GRO) are driven through their group's lowest
+        # channel and refuse channel commands; visit addressable channels only.
+        for channel in self._driver._addressable_channels(count):
             # A non-digitizing channel (e.g. a plain power-supply module) can
             # answer SENS:FUNC:VOLT?/CURR? (ordinary measurement enables) but
             # never replies at all to SENS:SWE:POIN? -- no SCPI error, just a

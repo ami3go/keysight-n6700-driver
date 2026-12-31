@@ -66,6 +66,9 @@ class SimBench:
     def channel_count(self) -> int:
         return self.driver.channel_count()
 
+    def list_channels(self) -> list[int]:
+        return self.driver.list_channels()
+
     def query_scpi(self, command: str) -> str:
         return self.driver.query_scpi(command)
 

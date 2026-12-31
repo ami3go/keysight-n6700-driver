@@ -92,6 +92,16 @@ methods:
   - alias
   device_facing: true
   execution_status: not_yet_run
+- method: channel_groups
+  canonical_method: channel_groups
+  aliases: []
+  implementation_target: keysight_n6700.driver.N6700.channel_groups
+  signature: 'channel_groups(self, alias: ''str | None'' = None) -> ''dict[int, tuple[int, ...]]'''
+  required_arguments: []
+  optional_arguments:
+  - alias
+  device_facing: true
+  execution_status: not_yet_run
 - method: channel_model
   canonical_method: channel_model
   aliases: []
