@@ -936,6 +936,24 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 recovery_action=OPERATOR_ACTION_REQUIRED,
             )
 
+    def _safe_state_unreachable(
+        self, alias: str, early_off_failure: Exception | None
+    ) -> DriverError | None:
+        if not self._auto_shutdown_on_disconnect:
+            self._last_shutdown.pop(alias, None)
+            return None
+        self._last_shutdown[alias] = ShutdownResult()
+        cause = (
+            f"the session was lost and the output-off failed: {early_off_failure}"
+            if early_off_failure is not None
+            else "the session was lost before the shutdown; outputs may still be ON"
+        )
+        return DriverOperationUncertainError(
+            f"safe state not confirmed on disconnect: {cause}",
+            code="LPDS-SAF-010",
+            recovery_action=OPERATOR_ACTION_REQUIRED,
+        )
+
     def get_last_shutdown_result(self, alias: str = "default") -> ShutdownResult | None:
         """Result of the most recent shutdown of ``alias``.
 

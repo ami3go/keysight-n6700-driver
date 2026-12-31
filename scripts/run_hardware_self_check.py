@@ -378,7 +378,12 @@ def main(argv: Iterable[str] | None = None) -> int:
             )
             print(f"  output test: {report.output_test['status']}")
     finally:
-        drv.disconnect()
+        try:
+            drv.disconnect()
+        except DriverError as exc:
+            # Outputs not confirmed OFF; keep the report of the run.
+            print(f"Disconnect failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            report.results.append(CheckResult("disconnect", "fail", f"{type(exc).__name__}: {exc}"))
 
     run_dir = write_report(report, args.results_dir)
     summary = report.summary()

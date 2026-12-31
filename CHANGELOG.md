@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+`disconnect()` after a transport fault no longer looks like a safe shutdown (#132). It closed the dead session and returned normally although the outputs were never confirmed OFF, and `get_last_shutdown_result()` could still report an older success. **Behavior change:** `disconnect()` and `disconnect_all()` still close the session, then raise `DriverOperationUncertainError` (`LPDS-SAF-010`; `disconnect_all()` reports it in its `LPDS-CON-010`). `connect(replace=True)` logs it and goes on. Nothing is reported if the shutdown on disconnect is turned off. The hardware self-check script records it as a failed check and still writes its report.
+
 A shutdown of a mainframe with paralleled output groups leaves no +312 behind (#138). With strict error checking off, the refusals of the output-offs sent to group members stayed in the error queue, and the next checked enable failed on them. **Behavior change:** such a shutdown now empties the queue after the outputs have been read back and logs what it held, as it already did with strict checking on. Without groups the queue is left alone.
 
 A new thread that happens to get the ID of an exited capture owner no longer has the owner's access to typed calls (#137). It is refused like any other thread, and the error now says that `abort_digitize()` recovers the abandoned capture.

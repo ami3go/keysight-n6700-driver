@@ -256,7 +256,8 @@ def test_transient_call_and_fault_seen_on_another_channel_do_not_deadlock(channe
     )
     assert isinstance(paused.worker.error, DriverError)
     assert isinstance(other.error, DriverError)
-    drv.disconnect()
+    with pytest.raises(DriverOperationUncertainError, match="LPDS-SAF-010"):
+        drv.disconnect()  # the dead session cannot confirm the outputs OFF (#132)
 
 
 # -- emergency output-off -------------------------------------------------------

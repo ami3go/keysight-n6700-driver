@@ -69,7 +69,11 @@
   and do the normal verified shutdown. Nothing is sent early if the shutdown on
   disconnect is off or a digitizer capture is held. The early output-off is never
   the confirmation: if the shutdown cannot be verified afterwards, a disconnect
-  raises and a replacement logs an error. `disconnect_all()` closes its sessions
+  raises and a replacement logs an error. This includes a session that a
+  transport fault has already ended: nothing can be sent or read back, so a
+  disconnect closes it and raises `DriverOperationUncertainError`
+  (`LPDS-SAF-010`); the outputs may still be ON (#132). Only with the shutdown on
+  disconnect turned off is nothing reported. `disconnect_all()` closes its sessions
   one after the other, so this applies to each session when its turn comes.
 - `connect(replace=True)` touches the existing session only after the new one has
   opened and identified itself. A replacement that cannot open (unreachable host,

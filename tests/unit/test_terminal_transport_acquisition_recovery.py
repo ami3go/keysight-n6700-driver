@@ -24,6 +24,12 @@ def _load(driver: N6700) -> ElectronicLoadChannel:
     return ElectronicLoadChannel(driver, 3, classify_module("N6791A"))
 
 
+def _disconnect_unconfirmed(driver: N6700, method: str, **kwargs: str) -> None:
+    """The transport is dead, so the disconnect cannot confirm the outputs OFF (#132)."""
+    with pytest.raises(DriverOperationUncertainError, match="LPDS-SAF-010"):
+        getattr(driver, method)(**kwargs)
+
+
 def test_faulted_transport_releases_bookkeeping_without_claiming_safe_off(driver: N6700) -> None:
     channel = _load(driver)
     channel.configure_digitize("voltage", points=10, interval_s=20.48e-6)
@@ -42,7 +48,7 @@ def test_faulted_transport_releases_bookkeeping_without_claiming_safe_off(driver
     with pytest.raises(DriverPreconditionError):
         channel.arm_digitize()
 
-    driver.disconnect()
+    _disconnect_unconfirmed(driver, "disconnect")
     driver.connect(connection_type="simulated")
     assert driver.query_scpi("OUTP? (@1)") in {"0", "1"}
 
@@ -90,7 +96,7 @@ def test_transport_fault_invalidates_only_affected_alias(driver: N6700) -> None:
     assert driver._digitize_leases.owner("default") is None
     assert driver.query_scpi("OUTP? (@1)", alias="second") in {"0", "1"}
     assert driver.get_connection_state("second")["state"] == "connected"
-    driver.disconnect(alias="default")
+    _disconnect_unconfirmed(driver, "disconnect", alias="default")
     driver.disconnect(alias="second")
 
 
@@ -116,7 +122,7 @@ def test_repeated_transport_fault_cleanup_is_idempotent(driver: N6700) -> None:
     driver._reconcile_terminal_transport_lease("default")
     driver._reconcile_terminal_transport_lease("default")
     assert driver._digitize_leases.owner("default") is None
-    driver.disconnect_all()
+    _disconnect_unconfirmed(driver, "disconnect_all")
 
 
 def test_transport_timeout_during_point_readback_quarantines_session(
@@ -141,7 +147,7 @@ def test_transport_timeout_during_point_readback_quarantines_session(
     assert channel.digitize_status.state.value == "unknown"
     assert driver._digitize_leases.owner("default") is None
     assert driver.get_connection_state()["state"] == "faulted"
-    driver.disconnect()
+    _disconnect_unconfirmed(driver, "disconnect")
 
 
 def test_transport_timeout_during_abort_is_not_a_verified_abort(
@@ -166,7 +172,7 @@ def test_transport_timeout_during_abort_is_not_a_verified_abort(
     assert channel.digitize_status.state.value == "unknown"
     assert driver._digitize_leases.owner("default") is None
     assert driver.get_connection_state()["state"] == "faulted"
-    driver.disconnect()
+    _disconnect_unconfirmed(driver, "disconnect")
 
 
 def test_transport_failure_during_status_poll_preserves_uncertainty(
@@ -192,7 +198,7 @@ def test_transport_failure_during_status_poll_preserves_uncertainty(
     assert channel.digitize_status.state.value == "unknown"
     assert driver._digitize_leases.owner("default") is None
     assert "abort_failed" in str(getattr(exc.value, "details", {}).get("acquisition_cleanup"))
-    driver.disconnect()
+    _disconnect_unconfirmed(driver, "disconnect")
 
 
 def test_healthy_session_replacement_refuses_live_foreign_capture(driver: N6700) -> None:

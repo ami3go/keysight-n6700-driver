@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 
-from keysight_n6700 import N6700
+import pytest
+
+from keysight_n6700 import N6700, DriverOperationUncertainError
 
 
 def _spy(client, name, seen):
@@ -36,4 +38,6 @@ def test_raw_paths_use_updated_communication_timeout() -> None:
         assert seen["query"] == 7.0
         assert seen.get("query_binary_block", 7.0) == 7.0
     finally:
-        driver.disconnect_all()
+        # The failed binary query ended the session: OFF cannot be confirmed (#132).
+        with pytest.raises(DriverOperationUncertainError, match="LPDS-SAF-010"):
+            driver.disconnect_all()
