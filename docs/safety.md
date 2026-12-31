@@ -103,7 +103,9 @@
   N6705 Programmer's Reference documents, and every channel `1..count` the
   catalog does not mention on its own. Ungrouped, the commands are the same as
   before (`OUTP OFF,(@1:N)`, `OUTP? (@1:N)`), with one `SYST:GRO:CAT?` query
-  before them. The result lists every physical channel; a member reports its
+  between them. `OUTP OFF,(@1:N)` always goes out before that query, also on a
+  grouped mainframe, where the instrument may refuse it (+312) and the masters
+  then get their own `OUTP OFF` (#127). The result lists every physical channel; a member reports its
   master's readback, because the instrument refuses `OUTP?` to a member (+312).
   What the manuals leave open, and how the driver plays it safe:
   - Whether `SYST:CHAN:COUN?` counts physical channels or groups once outputs
@@ -118,8 +120,10 @@
     queued errors.
   - Whether a mainframe with N678xA SMUs answers `SYST:GRO:CAT?` (grouping does
     not apply to N678xA). If the query fails or its reply cannot be parsed, the
-    shutdown falls back to the old `OUTP OFF,(@1:count)` and logs a WARNING; a
-    query that times out delays the shutdown by the I/O timeout.
+    shutdown relies on the `OUTP OFF,(@1:count)` it has already sent and logs a
+    WARNING. If the query gets no reply at all, the session is lost: the outputs
+    were commanded off but cannot be read back, so the shutdown raises. Discovery
+    then raises the timeout too.
   None of this has been confirmed on a grouped mainframe yet
   (`docs/BENCH_RUNBOOK_BACKLOG.md` section 5).
 - Electronic-load SCPI commands are refused for a real module unless its

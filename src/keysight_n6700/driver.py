@@ -806,8 +806,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         """``SYST:GRO:CAT?`` for the safety shutdown; ``None`` if it cannot be read.
 
         The query is not documented for N678xA SMUs. If it fails or the reply
-        is not a clean catalog, the caller falls back to the old ``1..count``
-        rather than skip the shutdown.
+        is not a clean catalog, the caller falls back to the old ``1..count``.
+        A query that gets no reply faults the transport, so nothing can be sent
+        after it: ``OUTP OFF`` must go out first (#127).
         """
         try:
             response = session.client.query("SYST:GRO:CAT?", timeout_s=timeout_s)
@@ -825,9 +826,16 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
         The channel set comes from ``SYST:GRO:CAT?`` joined with
         ``1..SYST:CHAN:COUN?``, see :func:`_group_map`. Group members are not
-        addressed here: the instrument refuses that (+312).
+        addressed on purpose here: the instrument refuses that (+312).
+
+        ``1..count`` is switched off before the catalog is read, because an
+        unanswered catalog query ends the session. On a grouped mainframe that
+        first command may be refused; the masters then get their own.
         """
         count = parse_int(session.client.query("SYST:CHAN:COUN?", timeout_s=timeout_s))
+        counted = _output_chanlist(range(1, count + 1))
+        if counted:
+            session.client.write(f"OUTP OFF,{counted}", timeout_s=timeout_s)
         groups = cls._read_group_catalog(session, timeout_s)
         mapping = _group_map(count, groups)
         masters = tuple(mapping)
@@ -835,7 +843,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             return _OutputSet()
         members = {member: master for master, group in mapping.items() for member in group[1:]}
         chanlist = _output_chanlist(masters)
-        session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout_s)
+        if chanlist != counted:
+            session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout_s)
         return _OutputSet(masters, members, chanlist)
 
     def _shutdown_session(self, alias: str, session: ScpiSession) -> ShutdownResult:
@@ -1551,6 +1560,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         try:
             response = self._query("SYST:GRO:CAT?", alias=key, operation="channel_groups")
         except DriverError as exc:
+            if not self.is_connected(key):
+                raise  # no reply: the session is lost, "ungrouped" could not be used
             _log.warning("SYST:GRO:CAT? failed on %r; treating it as ungrouped: %s", key, exc)
             return ()
         groups = _parse_group_catalog(response)

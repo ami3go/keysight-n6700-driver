@@ -108,7 +108,9 @@ afterwards (`SYST:GRO:DEL:ALL`, `SYST:REB`) and remove the parallel wiring.
 5. Run `discover_modules()` and `list_channels()`; pass: only the masters
    are listed and `channel_groups()` matches `SYST:GRO:CAT?`.
 6. If an N678xA is installed, record whether `SYST:GRO:CAT?` answers on that
-   mainframe and what it returns.
+   mainframe and what it returns: a reply, only a `SYST:ERR?` entry, or nothing
+   until the timeout. With no reply the driver loses the session: discovery
+   fails and a shutdown cannot be verified (#127).
 
 Record everything in `$RUN/channel_groups.txt` and attach it to #73. Any
 answer that differs from the driver's assumptions in `docs/safety.md`
