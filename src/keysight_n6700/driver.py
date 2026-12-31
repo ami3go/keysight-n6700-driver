@@ -900,6 +900,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     def _apply_safe_state(self, alias: str, session: ScpiSession, *, reason: str) -> None:
         if not self._auto_shutdown_on_disconnect:
+            # Outputs may be on by now: an older result says nothing about them.
+            self._last_shutdown.pop(alias, None)
             return
         try:
             result = self.shutdown_all(alias=alias)
@@ -916,6 +918,12 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             )
 
     def get_last_shutdown_result(self, alias: str = "default") -> ShutdownResult | None:
+        """Result of the most recent shutdown of ``alias``.
+
+        A shutdown that raised is reported as a result without channels, whose
+        ``success`` is false. ``None``: no shutdown ran, or the session was
+        closed with the shutdown on disconnect turned off.
+        """
         return self._last_shutdown.get(self._key(alias))
 
     @capability(
@@ -3267,6 +3275,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         key = self._resolve_alias(alias)
         with self._alias_lock_output_off_first(key, self._write_all_outputs_off):
             entry = self._entry(key)  # under the lock: a replace may have just finished
+            # Not successful until verified: an exception below must not leave
+            # the result of an earlier shutdown in place.
+            self._last_shutdown[key] = ShutdownResult()
             installed = self._discovery.get(key, _AliasDiscovery()).channels
             # No error-queue I/O until the outputs are off: a slow or failing
             # SYST:ERR? must not delay OUTP OFF.
