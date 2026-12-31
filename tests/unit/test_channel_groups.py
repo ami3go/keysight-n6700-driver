@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 from scpi_driver_core.tracing.observer import RecordingTraceObserver
 
-from keysight_n6700 import N6700, DriverArgumentValueError
+from keysight_n6700 import N6700, DriverArgumentValueError, DriverError, DriverTimeoutError
 from keysight_n6700.arb_hil import _preflight_outputs
 from keysight_n6700.channel import ElectronicLoadChannel
 from keysight_n6700.simulator import SimN6700Instrument
@@ -276,6 +276,42 @@ def test_shutdown_falls_back_to_every_counted_channel_without_a_catalog() -> Non
         driver.disconnect()
 
 
+def _leave_catalog_unanswered(sim: SimN6700Instrument) -> list[str]:
+    """No reply at all, so the query times out and faults the transport, as over TCP and VISA."""
+    sent: list[str] = []
+    original = sim.execute
+
+    def silent(message: str):
+        sent.append(message.strip())
+        if message.strip().upper().startswith("SYST:GRO:CAT?"):
+            return None
+        return original(message)
+
+    sim.execute = silent
+    return sent
+
+
+@pytest.mark.parametrize("action", ["shutdown_all", "disconnect"])
+def test_unanswered_catalog_query_does_not_keep_the_outputs_on(action: str) -> None:
+    driver = N6700.connect_simulated(models=dict(FOUR_SUPPLIES), timeout_s=0.2)
+    sim = _sim(driver)
+    driver.write_scpi("OUTP ON,(@1,4)")
+    sent = _leave_catalog_unanswered(sim)
+    with pytest.raises(DriverError):  # OFF was sent but could not be read back
+        getattr(driver, action)()
+    assert sent.index("OUTP OFF,(@1:4)") < sent.index("SYST:GRO:CAT?")
+    assert not any(state.enabled for state in sim.channels.values())
+
+
+def test_unanswered_catalog_query_during_discovery_reports_the_timeout() -> None:
+    driver = N6700.connect_simulated(
+        models=dict(FOUR_SUPPLIES), timeout_s=0.2, discover=False
+    )
+    _leave_catalog_unanswered(_sim(driver))
+    with pytest.raises(DriverTimeoutError):
+        driver.discover_modules()
+
+
 def test_ungrouped_shutdown_sends_and_returns_what_it_did_before() -> None:
     observer = RecordingTraceObserver()
     driver = N6700.connect_simulated(protocol_trace=observer)
@@ -284,11 +320,11 @@ def test_ungrouped_shutdown_sends_and_returns_what_it_did_before() -> None:
         start = len(_tx(observer))
         result = driver._shutdown_session("default", driver._session(None))
         sent = _tx(observer)[start:]
-        # The one addition is the group catalog query; the output commands are unchanged.
+        # The one addition is the group catalog query, after the outputs are off (#127).
         assert sent == [
             "SYST:CHAN:COUN?",
-            "SYST:GRO:CAT?",
             "OUTP OFF,(@1:4)",
+            "SYST:GRO:CAT?",
             "*OPC?",
             "OUTP? (@1:4)",
         ]
