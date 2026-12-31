@@ -823,10 +823,10 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"VOLT {voltage:.12g},{self._chan}")
             return
         range_value = format_numeric_param("voltage_range", voltage_range, minimum=0.0)
-        self._guard_range_change("VOLT", voltage_range, allow_output_glitch)
-        self._write(
-            f"VOLT:RANG {range_value},{self._chan};:VOLT {voltage:.12g},{self._chan}"
-        )
+        with self._guarded_range_change("VOLT", voltage_range, allow_output_glitch):
+            self._write(
+                f"VOLT:RANG {range_value},{self._chan};:VOLT {voltage:.12g},{self._chan}"
+            )
 
     def get_voltage_setpoint(self) -> float:
         return self._query_float(f"VOLT? {self._chan}")
@@ -844,13 +844,25 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"CURR {current:.12g},{self._chan}")
             return
         range_value = format_numeric_param("current_range", current_range, minimum=0.0)
-        self._guard_range_change("CURR", current_range, allow_output_glitch)
-        self._write(
-            f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
-        )
+        with self._guarded_range_change("CURR", current_range, allow_output_glitch):
+            self._write(
+                f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
+            )
 
     def get_current_limit(self) -> float:
         return self._query_float(f"CURR? {self._chan}")
+
+    @contextmanager
+    def _guarded_range_change(
+        self, subsystem: Literal["VOLT", "CURR"], value: float | str, allow_output_glitch: bool
+    ) -> Iterator[None]:
+        """Check a range change, then hold the alias until the block has written it.
+
+        Otherwise another thread could enable the output in between.
+        """
+        with self._channel_transaction():
+            self._guard_range_change(subsystem, value, allow_output_glitch)
+            yield
 
     def _guard_range_change(
         self, subsystem: Literal["VOLT", "CURR"], value: float | str, allow_output_glitch: bool
@@ -881,16 +893,16 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
     def set_voltage_range(
         self, value: float | str, *, allow_output_glitch: bool = False
     ) -> None:
-        self._guard_range_change("VOLT", value, allow_output_glitch)
         range_value = format_numeric_param("voltage_range", value, minimum=0.0)
-        self._write(f"VOLT:RANG {range_value},{self._chan}")
+        with self._guarded_range_change("VOLT", value, allow_output_glitch):
+            self._write(f"VOLT:RANG {range_value},{self._chan}")
 
     def set_current_range(
         self, value: float | str, *, allow_output_glitch: bool = False
     ) -> None:
-        self._guard_range_change("CURR", value, allow_output_glitch)
         range_value = format_numeric_param("current_range", value, minimum=0.0)
-        self._write(f"CURR:RANG {range_value},{self._chan}")
+        with self._guarded_range_change("CURR", value, allow_output_glitch):
+            self._write(f"CURR:RANG {range_value},{self._chan}")
 
     def get_voltage_range(self) -> float:
         return self._query_float(f"VOLT:RANG? {self._chan}")
@@ -3072,10 +3084,10 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
-            self._guard_range_change("CURR", current_range, allow_output_glitch)
-            self._write(
-                f"CURR:RANG {range_value},{self._chan};:CURR:LIM {current:.12g},{self._chan}"
-            )
+            with self._guarded_range_change("CURR", current_range, allow_output_glitch):
+                self._write(
+                    f"CURR:RANG {range_value},{self._chan};:CURR:LIM {current:.12g},{self._chan}"
+                )
         else:
             self._write(f"CURR:LIM {current:.12g},{self._chan}")
 
@@ -3099,10 +3111,10 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
-            self._guard_range_change("CURR", current_range, allow_output_glitch)
-            self._write(
-                f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
-            )
+            with self._guarded_range_change("CURR", current_range, allow_output_glitch):
+                self._write(
+                    f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
+                )
         else:
             self._write(f"CURR {current:.12g},{self._chan}")
 
