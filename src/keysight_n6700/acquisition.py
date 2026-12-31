@@ -92,6 +92,13 @@ class AcquisitionTracker:
                 f"digitizing requires acquisition state {expected}; was {self.state.value}"
             )
 
+    def forget(self) -> None:
+        """Back to IDLE: the instrument no longer has this configuration."""
+        self.state = AcquisitionState.IDLE
+        self.observed_waiting = False
+        self.observed_active = False
+        self.explicit_trigger_requested = False
+
     def configure(self) -> None:
         self.require(
             AcquisitionState.IDLE,

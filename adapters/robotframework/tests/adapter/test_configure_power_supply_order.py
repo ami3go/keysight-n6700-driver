@@ -126,8 +126,9 @@ def test_failed_output_off_does_not_hide_the_enable_error(
     library: KeysightN6700Library, intercept: Intercept, caplog: pytest.LogCaptureFixture
 ) -> None:
     # The output was off. It goes on but reads back off once: enabling looks
-    # uncertain, and so does the cleanup because OUTP OFF is ignored.
-    replies = iter(["0", "0", "1"])
+    # uncertain, and so does the cleanup because OUTP OFF is ignored. The first
+    # two reads, by the keyword and by the driver, come before the enable.
+    replies = iter(["0", "0", "0", "1"])
     original = library._driver._query
 
     def query(command: str, **kwargs: object) -> str:

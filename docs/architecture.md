@@ -101,9 +101,11 @@ disconnect is enabled, no capture holds the digitizer lease and, for a replaceme
 arguments were accepted and the new session has opened. From that check until the teardown holds the alias lock, new
 captures on the alias are refused, because one could otherwise get the teardown refused
 after its outputs were switched off. If the early output-off fails and the session does
-not survive it, the teardown reports `LPDS-SAF-010` (a replacement logs it).
+not survive it, or was already lost to a transport fault, the teardown reports `LPDS-SAF-010` (a
+replacement logs it).
 
-A configure-then-enable call (SMU `configure_*_priority()`, load `configure_*()`, `set_input(True)`)
+A configure-then-enable call (SMU `configure_*_priority()`, load `configure_*()`) and every plain
+typed enable (`enable_output()`, `set_input(True)`, ...) run through `configure_then_enable()`. It
 holds the alias lock from its first setting through the error-queue check, the enable and its
 readback, so no other thread's call on the alias can come between the check and the enable. It
 takes no channel lock for the sequence and holds the core client lock only per command, so the

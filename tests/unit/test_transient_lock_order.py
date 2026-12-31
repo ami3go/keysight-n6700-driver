@@ -228,13 +228,19 @@ def test_transient_call_and_teardown_do_not_deadlock(
     drv.disconnect_all()
 
 
+@pytest.mark.parametrize(("name", "until"), [("abort", "trigger"), ("arm", "arm")])
 @pytest.mark.parametrize("channel", [SOURCE, LOAD])
-def test_transient_call_and_rediscovery_do_not_deadlock(channel: int) -> None:
+def test_transient_call_and_rediscovery_do_not_deadlock(
+    channel: int, name: str, until: str
+) -> None:
     drv = _bench()
-    paused = _Paused(drv, channel, "arm", "arm")
+    paused = _Paused(drv, channel, name, until)
     other = paused.race(drv.discover_modules, drv.channel(channel), "_invalidate_discovery")
     assert paused.worker.error is None
-    assert other.error is None
+    if name == "arm":  # an armed transient refuses the rediscovery (#131)
+        assert isinstance(other.error, DriverPreconditionError)
+    else:
+        assert other.error is None
     drv.disconnect()
 
 
@@ -250,7 +256,8 @@ def test_transient_call_and_fault_seen_on_another_channel_do_not_deadlock(channe
     )
     assert isinstance(paused.worker.error, DriverError)
     assert isinstance(other.error, DriverError)
-    drv.disconnect()
+    with pytest.raises(DriverOperationUncertainError, match="LPDS-SAF-010"):
+        drv.disconnect()  # the dead session cannot confirm the outputs OFF (#132)
 
 
 # -- emergency output-off -------------------------------------------------------
@@ -331,7 +338,9 @@ def test_early_output_off_is_repeated_after_the_other_call_switched_it_on() -> N
         while sim.instrument.channels[SOURCE].enabled and time.monotonic() < deadline:
             time.sleep(0.005)
         assert ch.get_output() is False
-        ch.output_on()
+        # Bare: a typed enable is refused while the output-off waits (#130).
+        drv._write("OUTP ON,(@1)", alias="default", operation="test")
+        assert ch.get_output() is True
     _join(other)
     assert other.error is None and other.result.success
     assert ch.get_output() is False
@@ -546,7 +555,9 @@ def test_early_output_off_is_not_the_confirmation(teardown: str) -> None:
     with drv._alias_lock("default"):
         other.start()
         assert _wait_until(lambda: not transport.instrument.channels[SOURCE].enabled)
-        drv.enable_output(SOURCE)
+        # Bare: a typed enable is refused while the output-off waits (#130).
+        drv._write("OUTP ON,(@1)", alias="default", operation="test")
+        assert transport.instrument.channels[SOURCE].enabled is True
     _join(other)
     assert other.error is None
     assert transport.instrument.channels[SOURCE].enabled is False

@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 from scpi_driver_core.tracing.observer import RecordingTraceObserver
 
-from keysight_n6700 import N6700, DriverArgumentValueError
+from keysight_n6700 import N6700, DriverArgumentValueError, DriverError, DriverTimeoutError
 from keysight_n6700.arb_hil import _preflight_outputs
 from keysight_n6700.channel import ElectronicLoadChannel
 from keysight_n6700.simulator import SimN6700Instrument
@@ -276,6 +276,42 @@ def test_shutdown_falls_back_to_every_counted_channel_without_a_catalog() -> Non
         driver.disconnect()
 
 
+def _leave_catalog_unanswered(sim: SimN6700Instrument) -> list[str]:
+    """No reply at all, so the query times out and faults the transport, as over TCP and VISA."""
+    sent: list[str] = []
+    original = sim.execute
+
+    def silent(message: str):
+        sent.append(message.strip())
+        if message.strip().upper().startswith("SYST:GRO:CAT?"):
+            return None
+        return original(message)
+
+    sim.execute = silent
+    return sent
+
+
+@pytest.mark.parametrize("action", ["shutdown_all", "disconnect"])
+def test_unanswered_catalog_query_does_not_keep_the_outputs_on(action: str) -> None:
+    driver = N6700.connect_simulated(models=dict(FOUR_SUPPLIES), timeout_s=0.2)
+    sim = _sim(driver)
+    driver.write_scpi("OUTP ON,(@1,4)")
+    sent = _leave_catalog_unanswered(sim)
+    with pytest.raises(DriverError):  # OFF was sent but could not be read back
+        getattr(driver, action)()
+    assert sent.index("OUTP OFF,(@1:4)") < sent.index("SYST:GRO:CAT?")
+    assert not any(state.enabled for state in sim.channels.values())
+
+
+def test_unanswered_catalog_query_during_discovery_reports_the_timeout() -> None:
+    driver = N6700.connect_simulated(
+        models=dict(FOUR_SUPPLIES), timeout_s=0.2, discover=False
+    )
+    _leave_catalog_unanswered(_sim(driver))
+    with pytest.raises(DriverTimeoutError):
+        driver.discover_modules()
+
+
 def test_ungrouped_shutdown_sends_and_returns_what_it_did_before() -> None:
     observer = RecordingTraceObserver()
     driver = N6700.connect_simulated(protocol_trace=observer)
@@ -284,11 +320,11 @@ def test_ungrouped_shutdown_sends_and_returns_what_it_did_before() -> None:
         start = len(_tx(observer))
         result = driver._shutdown_session("default", driver._session(None))
         sent = _tx(observer)[start:]
-        # The one addition is the group catalog query; the output commands are unchanged.
+        # The one addition is the group catalog query, after the outputs are off (#127).
         assert sent == [
             "SYST:CHAN:COUN?",
-            "SYST:GRO:CAT?",
             "OUTP OFF,(@1:4)",
+            "SYST:GRO:CAT?",
             "*OPC?",
             "OUTP? (@1:4)",
         ]
@@ -381,5 +417,56 @@ def test_invalid_channel_errors_are_unchanged_without_groups(discover: bool) -> 
         for channel in (0, 3, 5):
             with pytest.raises(DriverArgumentValueError, match=f"invalid channel {channel}; installed count is 2"):
                 driver.channel_model(channel)
+    finally:
+        driver.disconnect()
+
+
+# -- #138: the driver's own refused member output-offs ------------------------------
+
+
+def _grouped_with_load() -> N6700:
+    return _grouped([(1, 2)], "physical", models={1: "N6751A", 2: "N6751A", 3: "N6791A"})
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_grouped_shutdown_leaves_no_error_behind(
+    strict: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    driver = _grouped_with_load()
+    try:
+        driver.set_strict_error_checking(strict)
+        _sim(driver)._push_error(-222, "older error")
+        assert driver.shutdown_all().success
+        assert _sim(driver).errors == []
+        assert "older error" in caplog.text  # drained errors are logged, not lost
+        driver.load(3).set_input(True)
+        assert driver.load(3).get_input() is True
+    finally:
+        driver.disconnect()
+
+
+def test_ungrouped_shutdown_leaves_the_queue_alone_without_strict_checking() -> None:
+    driver = N6700.connect_simulated(models={1: "N6751A", 2: "N6751A"})
+    try:
+        driver.set_strict_error_checking(False)
+        _sim(driver)._push_error(-222, "older error")
+        assert driver.shutdown_all().success
+        assert [code for code, _ in _sim(driver).errors] == [-222]
+    finally:
+        driver.disconnect()
+
+
+def test_unreadable_queue_does_not_fail_a_verified_grouped_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _grouped_with_load()
+    try:
+        driver.set_strict_error_checking(False)
+        sim = _sim(driver)
+        original = sim.execute
+        monkeypatch.setattr(
+            sim, "execute", lambda m: "garbage" if m.startswith("SYST:ERR") else original(m)
+        )
+        assert driver.shutdown_all().success
     finally:
         driver.disconnect()

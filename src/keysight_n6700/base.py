@@ -20,12 +20,10 @@ from scpi_driver_core.transport.models import TransportState
 
 from ._translate import translated
 from .exceptions import (
-    OPERATOR_ACTION_REQUIRED,
     RECONNECT_REQUIRED,
     DriverConnectionError,
     DriverError,
     DriverInternalError,
-    DriverOperationUncertainError,
     DriverPreconditionError,
     DriverStateError,
 )
@@ -239,6 +237,15 @@ class BaseInstrument:
 
     def _apply_safe_state(self, alias: str, session: ScpiSession, *, reason: str) -> None:
         pass
+
+    def _safe_state_unreachable(
+        self, alias: str, early_off_failure: Exception | None
+    ) -> DriverError | None:
+        """The session was lost before the safe state could be applied.
+
+        Returns the error to report once the session is closed, or ``None``.
+        """
+        return None
 
     def _on_disconnected(self, alias: str) -> None:
         pass
@@ -467,8 +474,9 @@ class BaseInstrument:
         """Shut down and close the session of ``alias``.
 
         ``early_off_failure`` is what :meth:`_teardown_lock` yielded. If the
-        session did not survive it, the safe state cannot be verified any more
-        and this reports that instead of an ordinary disconnect.
+        session is lost, by that or by an earlier fault, the safe state cannot
+        be verified any more. The session is closed all the same, and this
+        reports it instead of an ordinary disconnect.
         """
         key = self._key(alias)
         # While still connected, attempt the best-effort source/load safe
@@ -491,14 +499,10 @@ class BaseInstrument:
                 except BaseException as exc:
                     failure = exc
                     _log.error("safe state NOT confirmed for alias %r: %s", key, exc)
-            elif early_off_failure is not None:
-                failure = DriverOperationUncertainError(
-                    "safe state not confirmed on disconnect: the session was lost and the "
-                    f"output-off failed: {early_off_failure}",
-                    code="LPDS-SAF-010",
-                    recovery_action=OPERATOR_ACTION_REQUIRED,
-                )
-                _log.error("safe state NOT confirmed for alias %r: %s", key, failure)
+            else:
+                failure = self._safe_state_unreachable(key, early_off_failure)
+                if failure is not None:
+                    _log.error("safe state NOT confirmed for alias %r: %s", key, failure)
 
             with suppress(DriverStateError):
                 self._set_state(key, SessionState.CLOSING)
@@ -739,6 +743,8 @@ class BaseInstrument:
         with self._alias_lock(key):
             entry = self._entry(key)  # under the lock: never reopen a replaced session
             self._set_state(key, SessionState.RECOVERING)
+            # The instrument may have been rebooted or power-cycled meanwhile.
+            self._on_disconnected(key)
             try:
                 with translated(operation="reconnect"):
                     with suppress(Exception):

@@ -171,7 +171,7 @@ capabilities:
     aliases: []
 - capability_id: channel.module.discover
   display_name: Discover Modules
-  description: ''
+  description: Read the installed modules and replace all channel handles of the alias.
   category: channel
   standard: true
   risk_level: none

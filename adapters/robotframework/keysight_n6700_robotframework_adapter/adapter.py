@@ -30,6 +30,7 @@ from keysight_n6700 import (
     read_arb_csv,
     shape_from_name,
 )
+from keysight_n6700.channel import configure_then_enable
 
 from .version import __version__
 
@@ -332,25 +333,17 @@ class KeysightN6700Library:
             self._driver.check_errors(alias=alias)
 
     @not_keyword
-    def _enable_output(
-        self, channel: PowerSupplyChannel, alias: str | None, *, leave_on: bool
-    ) -> None:
-        """Enable through the verified path; on failure say what state the output is in.
+    def _enable_output(self, channel: PowerSupplyChannel, *, leave_on: bool) -> None:
+        """Enable through the driver's checked path; its error says what state the output is in.
 
         ``leave_on`` never switches the output off; otherwise a failure attempts output-off.
         """
-        number = channel.channel
         try:
-            self._driver.enable_output(number, alias=alias)
-            self._post_write(alias)
+            configure_then_enable(
+                [channel], lambda: None, enable=True, verify=True, leave_live_on=leave_on
+            )
         except BaseException as primary:
-            outcome: str | None
-            if leave_on:
-                outcome = _live_output_outcome(channel)
-            else:
-                outcome = self._switch_off_after(number, alias, "the failed enable")
-            if outcome is not None:
-                _attach_outcome(primary, outcome)
+            logger.warn(f"enabling channel {channel.channel} failed: {primary}")
             raise
 
     @not_keyword
@@ -1256,7 +1249,7 @@ class KeysightN6700Library:
             self._handle_failed_settings(primary, ch, alias, requested, switch_off)
             raise
         if output_enabled:
-            self._enable_output(ch, alias, leave_on=leave_on)
+            self._enable_output(ch, leave_on=leave_on)
         return {
             "channel": ch_num,
             "voltage_V": voltage_v,

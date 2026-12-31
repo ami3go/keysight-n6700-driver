@@ -9,6 +9,15 @@
   accidentally energize a channel while only meaning to program it. Some
   `configure_*` methods can also enable, but only when asked to
   (`output=True`, `input_on=True`); the default is off.
+- Every typed enable follows one set of rules: `enable_output()`,
+  `set_power_outputs()`, `set_load_inputs()`, `set_channel_enabled()`, a
+  channel's `output_on()` / `set_output(True)` and `input_on()` /
+  `set_input(True)`, the `configure_*` methods below and the Robot keywords
+  built on them. They read the SCPI error queue back empty and read the present
+  output state, then enable and verify with `*OPC?` and `OUTP?`. If that fails,
+  an output that was OFF is switched off again and one that was already ON
+  stays ON, and the error says which. With several channels this is decided for
+  each one. Raw SCPI is not covered.
 - `configure_smu_voltage_priority(output=True)` and
   `configure_smu_current_priority(output=True)` enable the output last, after
   reading the SCPI error queue back empty, and verify it with `*OPC?` and
@@ -38,6 +47,11 @@
   a teardown) does not wait and goes out between two commands; the call then
   does not switch the output or input on, switches it off and verifies it (even
   one that was ON before) and raises `DriverInterlockError` (`LPDS-SAF-030`).
+- `clear_protection()` holds the alias for the whole call. It switches the
+  output off and reads that back before it sends `OUTP:PROT:CLE`, because the
+  clear returns an output to its state before the fault. If the OFF cannot be
+  confirmed, the latch is not cleared. `restore_output=True` follows the enable
+  rules above, including `LPDS-SAF-030` after an emergency output-off.
 - Changing a source range while the output is ON may cause a temporary output
   dropout, so every typed source method that takes a range
   (`set_voltage_range`, `set_current_range`, and the `voltage_range=` /
@@ -55,7 +69,11 @@
   and do the normal verified shutdown. Nothing is sent early if the shutdown on
   disconnect is off or a digitizer capture is held. The early output-off is never
   the confirmation: if the shutdown cannot be verified afterwards, a disconnect
-  raises and a replacement logs an error. `disconnect_all()` closes its sessions
+  raises and a replacement logs an error. This includes a session that a
+  transport fault has already ended: nothing can be sent or read back, so a
+  disconnect closes it and raises `DriverOperationUncertainError`
+  (`LPDS-SAF-010`); the outputs may still be ON (#132). Only with the shutdown on
+  disconnect turned off is nothing reported. `disconnect_all()` closes its sessions
   one after the other, so this applies to each session when its turn comes.
 - `connect(replace=True)` touches the existing session only after the new one has
   opened and identified itself. A replacement that cannot open (unreachable host,
@@ -92,6 +110,10 @@
   Whether an N679xA keeps a completed, unfetched buffer across a sweep change
   is not documented and has not been bench-checked, so the restore is refused
   to be safe (#102); reading the sweep settings stays allowed.
+- `reconnect()` switches no output and resets nothing: whatever was ON or running
+  may still be. It drops all channel handles and everything cached about the
+  instrument, so check the state and configure profiles again afterwards. It is
+  refused while a digitizer capture is held on a working session.
 - `shutdown_all()` sends the transient aborts and `OUTP OFF` before it reads the
   error queue. Errors queued earlier are logged, and do not make a shutdown with
   outputs read back OFF fail; an abort the instrument rejects does.
@@ -103,7 +125,9 @@
   N6705 Programmer's Reference documents, and every channel `1..count` the
   catalog does not mention on its own. Ungrouped, the commands are the same as
   before (`OUTP OFF,(@1:N)`, `OUTP? (@1:N)`), with one `SYST:GRO:CAT?` query
-  before them. The result lists every physical channel; a member reports its
+  between them. `OUTP OFF,(@1:N)` always goes out before that query, also on a
+  grouped mainframe, where the instrument may refuse it (+312) and the masters
+  then get their own `OUTP OFF` (#127). The result lists every physical channel; a member reports its
   master's readback, because the instrument refuses `OUTP?` to a member (+312).
   What the manuals leave open, and how the driver plays it safe:
   - Whether `SYST:CHAN:COUN?` counts physical channels or groups once outputs
@@ -114,12 +138,14 @@
     still be an independent output, so the shutdown also sends `OUTP OFF` to each
     member on its own. With the group in effect the instrument refuses that with
     +312 and changes nothing (its master is already off); these +312 errors are
-    then in the error queue, and `shutdown_all()` logs them as it logs other
-    queued errors.
+    then in the error queue, and `shutdown_all()` empties the queue and logs
+    them with any other queued errors, also with strict error checking off (#138).
   - Whether a mainframe with N678xA SMUs answers `SYST:GRO:CAT?` (grouping does
     not apply to N678xA). If the query fails or its reply cannot be parsed, the
-    shutdown falls back to the old `OUTP OFF,(@1:count)` and logs a WARNING; a
-    query that times out delays the shutdown by the I/O timeout.
+    shutdown relies on the `OUTP OFF,(@1:count)` it has already sent and logs a
+    WARNING. If the query gets no reply at all, the session is lost: the outputs
+    were commanded off but cannot be read back, so the shutdown raises. Discovery
+    then raises the timeout too.
   None of this has been confirmed on a grouped mainframe yet
   (`docs/BENCH_RUNBOOK_BACKLOG.md` section 5).
 - Electronic-load SCPI commands are refused for a real module unless its

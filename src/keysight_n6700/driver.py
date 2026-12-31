@@ -49,6 +49,7 @@ from .channel import (
     ElectronicLoadChannel,
     PowerSupplyChannel,
     SMUChannel,
+    configure_then_enable,
     forget_profiles_after,
 )
 from .configuration import ConfigurationMixin
@@ -207,7 +208,7 @@ class _OutputSet:
 class _AliasDiscovery:
     channel_count: int = 0
     # SYST:GRO:CAT? once per session: a group change only takes effect after
-    # a reboot, which ends the session. ``None`` until read.
+    # a reboot, which ends the session; reconnect() drops this. ``None`` until read.
     groups: ChannelGroups | None = None
     capabilities: dict[int, ChannelCapabilities] = field(default_factory=dict)
     channels: dict[int, BaseChannel] = field(default_factory=dict)
@@ -234,11 +235,8 @@ class _AliasFacade:
     def write_checked(self, command: str) -> None:
         self._driver.write_checked(command, alias=self._alias, operation="channel")
 
-    def operation_lock(self) -> AbstractContextManager[None]:
-        return self._driver._operation_lock(alias=self._alias)
-
     def alias_lock(self) -> AbstractContextManager[bool]:
-        # Unlike operation_lock() this needs no live session, so a stale handle
+        # Unlike _operation_lock() this needs no live session, so a stale handle
         # still reports its own error (stale token, superseded wait).
         return self._driver._alias_lock(self._alias)
 
@@ -269,8 +267,8 @@ class _AliasFacade:
     def _discard_earlier_errors(self, operation: str) -> None:
         self._driver._discard_earlier_errors(operation, alias=self._alias)
 
-    def set_channel_enabled(self, channels: list[int], enabled: bool) -> None:
-        self._driver.set_channel_enabled(channels, enabled, alias=self._alias)
+    def _switch_channels_verified(self, channels: Sequence[int], enabled: bool) -> None:
+        self._driver._switch_channels_verified(channels, enabled, alias=self._alias)
 
     def _begin_digitize(self, channel: int) -> None:
         self._driver._begin_digitize(channel, alias=self._alias)
@@ -666,9 +664,10 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         return TransportBuild(InstrumentedTransport(transport, tracer), tracer)
 
     def _on_disconnected(self, alias: str) -> None:
-        # Called under the alias lock, always and only once the alias is
-        # unpublished. A refused disconnect must keep the discovery: the owner of
-        # the capture that refused it needs a channel handle to fetch or abort.
+        # Called under the alias lock, once the alias is unpublished or, for a
+        # reconnect, before its session is closed. A refused disconnect or
+        # reconnect must keep the discovery: the owner of the capture that
+        # refused it needs a channel handle to fetch or abort.
         discovery = self._discovery.pop(alias, None)
         if discovery is not None:
             for previous_channel in discovery.channels.values():
@@ -806,8 +805,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         """``SYST:GRO:CAT?`` for the safety shutdown; ``None`` if it cannot be read.
 
         The query is not documented for N678xA SMUs. If it fails or the reply
-        is not a clean catalog, the caller falls back to the old ``1..count``
-        rather than skip the shutdown.
+        is not a clean catalog, the caller falls back to the old ``1..count``.
+        A query that gets no reply faults the transport, so nothing can be sent
+        after it: ``OUTP OFF`` must go out first (#127).
         """
         try:
             response = session.client.query("SYST:GRO:CAT?", timeout_s=timeout_s)
@@ -825,9 +825,16 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
         The channel set comes from ``SYST:GRO:CAT?`` joined with
         ``1..SYST:CHAN:COUN?``, see :func:`_group_map`. Group members are not
-        addressed here: the instrument refuses that (+312).
+        addressed on purpose here: the instrument refuses that (+312).
+
+        ``1..count`` is switched off before the catalog is read, because an
+        unanswered catalog query ends the session. On a grouped mainframe that
+        first command may be refused; the masters then get their own.
         """
         count = parse_int(session.client.query("SYST:CHAN:COUN?", timeout_s=timeout_s))
+        counted = _output_chanlist(range(1, count + 1))
+        if counted:
+            session.client.write(f"OUTP OFF,{counted}", timeout_s=timeout_s)
         groups = cls._read_group_catalog(session, timeout_s)
         mapping = _group_map(count, groups)
         masters = tuple(mapping)
@@ -835,7 +842,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             return _OutputSet()
         members = {member: master for master, group in mapping.items() for member in group[1:]}
         chanlist = _output_chanlist(masters)
-        session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout_s)
+        if chanlist != counted:
+            session.client.write(f"OUTP OFF,{chanlist}", timeout_s=timeout_s)
         return _OutputSet(masters, members, chanlist)
 
     def _shutdown_session(self, alias: str, session: ScpiSession) -> ShutdownResult:
@@ -871,6 +879,11 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             states = dict(
                 zip(outputs.masters, (parse_bool(item) for item in raw_states), strict=True)
             )
+        if outputs.members and not self._strict_error_checking:
+            # The refused member output-offs would block the next checked enable.
+            # With strict checking, shutdown_all() reads the queue itself, because
+            # it still needs it to find a rejected abort.
+            self._discard_shutdown_errors(alias, session, timeout)
         results: list[ShutdownChannelResult] = []
         for channel in sorted((*outputs.masters, *outputs.members)):
             master = outputs.members.get(channel, channel)
@@ -889,8 +902,25 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             )
         return ShutdownResult(tuple(results))
 
+    @staticmethod
+    def _discard_shutdown_errors(alias: str, session: ScpiSession, timeout_s: float | None) -> None:
+        """Empty and log the error queue; the outputs are read back already, so never raise."""
+        try:
+            errors = ScpiErrorQueue(client=session.client).drain(timeout_s=timeout_s)
+        except Exception as exc:
+            _log.warning("SCPI error queue not read after the shutdown of %r: %s", alias, exc)
+            return
+        if errors:
+            _log.warning(
+                "SCPI errors queued before or during shutdown of %r: %s",
+                alias,
+                [(item.code, item.message) for item in errors],
+            )
+
     def _apply_safe_state(self, alias: str, session: ScpiSession, *, reason: str) -> None:
         if not self._auto_shutdown_on_disconnect:
+            # Outputs may be on by now: an older result says nothing about them.
+            self._last_shutdown.pop(alias, None)
             return
         try:
             result = self.shutdown_all(alias=alias)
@@ -906,7 +936,31 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 recovery_action=OPERATOR_ACTION_REQUIRED,
             )
 
+    def _safe_state_unreachable(
+        self, alias: str, early_off_failure: Exception | None
+    ) -> DriverError | None:
+        if not self._auto_shutdown_on_disconnect:
+            self._last_shutdown.pop(alias, None)
+            return None
+        self._last_shutdown[alias] = ShutdownResult()
+        cause = (
+            f"the session was lost and the output-off failed: {early_off_failure}"
+            if early_off_failure is not None
+            else "the session was lost before the shutdown; outputs may still be ON"
+        )
+        return DriverOperationUncertainError(
+            f"safe state not confirmed on disconnect: {cause}",
+            code="LPDS-SAF-010",
+            recovery_action=OPERATOR_ACTION_REQUIRED,
+        )
+
     def get_last_shutdown_result(self, alias: str = "default") -> ShutdownResult | None:
+        """Result of the most recent shutdown of ``alias``.
+
+        A shutdown that raised is reported as a result without channels, whose
+        ``success`` is false. ``None``: no shutdown ran, or the session was
+        closed with the shutdown on disconnect turned off.
+        """
         return self._last_shutdown.get(self._key(alias))
 
     @capability(
@@ -1132,7 +1186,24 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         return _connection_info_dict(self._connection_info(alias=alias, refresh=refresh))
 
     def reconnect(self, alias: str | None = None) -> dict[str, Any]:
-        return _connection_info_dict(self._reconnect_info(alias))
+        """Close and reopen the session, for example after a reboot or a transport fault.
+
+        Nothing read or configured before is kept: channel handles become stale
+        and the modules, channel groups and LIST/ARB profiles are read or must
+        be configured again. Get new handles from the driver afterwards.
+        No output is switched and nothing is reset, so an output that was ON,
+        or a transient that was running, may still be.
+
+        Refused with ``DriverResourceBusyError`` while a digitizer capture is
+        held on a working session: fetch or abort it first.
+        """
+        key = self._resolve_alias(alias)
+        self._entry(key)
+        with self._alias_lock(key):
+            self._reconcile_terminal_transport_lease(key)
+            self._recover_abandoned_digitize(key, "reconnect")
+            self._digitize_leases.require_idle(key, "reconnect")
+            return _connection_info_dict(self._reconnect_info(key))
 
     def _write(self, command: str, *, alias: str | None, operation: str) -> None:
         key = self._resolve_alias(alias)
@@ -1551,6 +1622,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         try:
             response = self._query("SYST:GRO:CAT?", alias=key, operation="channel_groups")
         except DriverError as exc:
+            if not self.is_connected(key):
+                raise  # no reply: the session is lost, "ungrouped" could not be used
             _log.warning("SYST:GRO:CAT? failed on %r; treating it as ungrouped: %s", key, exc)
             return ()
         groups = _parse_group_catalog(response)
@@ -1646,11 +1719,26 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
 
     @capability("channel.module.discover", category="channel", risk_level="none")
     def discover_modules(self, alias: str | None = None) -> dict[int, ChannelCapabilities]:
+        """Read the installed modules and replace all channel handles of the alias.
+
+        Refused, before any I/O, while a digitizer capture is held or while a
+        source or load transient is armed or running: wait for it to complete
+        or abort it first. A run that has ended counts as running until a
+        ``wait_*_transient_complete()``, a supervisor or an abort has seen it.
+        """
         key = self._resolve_alias(alias)
         self._digitize_leases.require_idle(key, "discover_modules")
         entry = self._entry(key)
         with entry.lock:
             discovery = self._discovery.setdefault(key, _AliasDiscovery())
+            for number, active_channel in sorted(discovery.channels.items()):
+                # Revoking its handle would take away the means to stop the run (#131).
+                if active_channel._transient_in_progress():
+                    raise DriverPreconditionError(
+                        f"discover_modules() refused: a transient is armed or running on "
+                        f"channel {number}; wait for it to complete or abort it first",
+                        details={"channel": number},
+                    )
             # A stale channel handle must not outlive a discovery attempt, even
             # when a model/option query times out part way through rediscovery.
             for previous_channel in discovery.channels.values():
@@ -2620,49 +2708,91 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 code="LPDS-STA-020",
             )
 
-    def set_power_outputs(
-        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    def _switch_channels_verified(
+        self,
+        channels: Sequence[int],
+        enabled: bool,
+        *,
+        alias: str | None = None,
+        operation: str = "set_channel_enabled",
     ) -> None:
+        """Switch sources and loads and read them back; no error-queue check before it."""
         key = self._resolve_alias(alias)
-        unique = sorted(set(channels))
-        for channel_number in unique:
-            self.power_supply(channel_number, alias=key)
-        self._set_outputs_verified(unique, enabled, alias=key, operation="set_power_outputs")
-
-    def set_load_inputs(
-        self, channels: Sequence[int], enabled: bool, alias: str | None = None
-    ) -> None:
-        key = self._resolve_alias(alias)
-        unique = sorted(set(channels))
-        loads = [self.load(channel_number, alias=key) for channel_number in unique]
-        real_channels = [load.channel for load in loads if load.capabilities.model != "SIM_LOAD"]
-        sim_channels = [load.channel for load in loads if load.capabilities.model == "SIM_LOAD"]
-        if real_channels:
-            self._set_outputs_verified(real_channels, enabled, alias=key, operation="set_load_inputs")
-        for channel_number in sim_channels:
-            # Reads SIM:LOAD:INP? back, as OUTP? is read back for the others.
-            self.load(channel_number, alias=key)._set_enable_state_verified(enabled)
-
-    def set_channel_enabled(
-        self, channels: Sequence[int], enabled: bool, alias: str | None = None
-    ) -> None:
-        key = self._resolve_alias(alias)
-        unique = sorted(set(channels))
         regular: list[int] = []
-        simulated_loads: list[int] = []
-        for channel_number in unique:
+        simulated_loads: list[ElectronicLoadChannel] = []
+        for channel_number in sorted(set(channels)):
             item = self.channel(channel_number, alias=key)
             if isinstance(item, ElectronicLoadChannel) and item.capabilities.model == "SIM_LOAD":
-                simulated_loads.append(channel_number)
+                simulated_loads.append(item)
             elif isinstance(item, (PowerSupplyChannel, ElectronicLoadChannel)):
                 regular.append(channel_number)
             else:
                 raise DriverUnsupportedOperationError(f"channel {channel_number} cannot be enabled")
         if regular:
-            self._set_outputs_verified(regular, enabled, alias=key, operation="set_channel_enabled")
-        for channel_number in simulated_loads:
-            # Bare: ElectronicLoadChannel._set_enable_state_verified() reads it back.
-            self.load(channel_number, alias=key)._write_input(enabled)
+            self._set_outputs_verified(regular, enabled, alias=key, operation=operation)
+        for load in simulated_loads:
+            # SIM_LOAD has its own input command, which OUTP? does not read back.
+            load._write_input(enabled)
+            if load.get_input() is not enabled:
+                raise DriverOperationUncertainError(
+                    f"channel {load.channel} load input did not switch {format_bool(enabled)}",
+                    code="LPDS-STA-020",
+                )
+
+    def set_power_outputs(
+        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    ) -> None:
+        """Switch source outputs on or off and read them back.
+
+        Switching on first checks the SCPI error queue, whatever the strict
+        error checking says. If it fails, the outputs that were OFF before are
+        switched off again; those that were ON stay ON and the error says so.
+        Switching off sends ``OUTP OFF`` before anything else.
+        """
+        key = self._resolve_alias(alias)
+        unique = sorted(set(channels))
+        if not unique:
+            raise DriverArgumentValueError("at least one channel is required", code="LPDS-ARG-003")
+        if enabled:
+            self._enable_checked(unique, self.power_supply, alias=key)
+            return
+        for channel_number in unique:
+            self.power_supply(channel_number, alias=key)
+        self._set_outputs_verified(unique, False, alias=key, operation="set_power_outputs")
+
+    def set_load_inputs(
+        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    ) -> None:
+        """Switch load inputs on or off, by the rules of :meth:`set_power_outputs`."""
+        key = self._resolve_alias(alias)
+        unique = sorted(set(channels))
+        if enabled:
+            self._enable_checked(unique, self.load, alias=key)
+            return
+        for channel_number in unique:
+            self.load(channel_number, alias=key)
+        self._switch_channels_verified(unique, False, alias=key, operation="set_load_inputs")
+
+    def set_channel_enabled(
+        self, channels: Sequence[int], enabled: bool, alias: str | None = None
+    ) -> None:
+        """Switch sources and loads on or off, by the rules of :meth:`set_power_outputs`."""
+        key = self._resolve_alias(alias)
+        unique = sorted(set(channels))
+        if enabled:
+            self._enable_checked(unique, self.channel, alias=key)
+        else:
+            self._switch_channels_verified(unique, False, alias=key)
+
+    def _enable_checked(
+        self, channels: Sequence[int], resolve: Callable[..., BaseChannel], *, alias: str
+    ) -> None:
+        """Enable ``channels``, looked up with ``resolve``, as one checked sequence."""
+        if not channels:
+            return
+        with self._alias_lock(alias):
+            items = [resolve(channel_number, alias=alias) for channel_number in channels]
+            configure_then_enable(items, lambda: None, enable=True, verify=True)
 
     @capability("source.output.enable", category="source", risk_level="high", mutating=True, may_energize_or_sink_power=True)
     def enable_output(self, channel: int, alias: str | None = None) -> None:
@@ -2995,7 +3125,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     ) -> DigitizeTiming:
         """Reserve and verify an exact acquisition configuration in one session transaction.
 
-        Holds this session's reentrant operation lock from the first setting
+        Holds the alias lock, but not the core client lock (an emergency
+        output-off still goes out between two commands), from the first setting
         through configured points/offset/interval, shared-memory consistency
         checks and error-queue readback. The driver-wide alias acquisition
         lease then remains owned by this same thread/channel until validated
@@ -3008,7 +3139,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         the physical mainframe against external independent controllers.
         """
         key = self._resolve_alias(alias)
-        with self._operation_lock(alias=key):
+        with self._alias_lock(key):
             target = self.load(channel, alias=key)
             target.configure_digitize(
                 function, points=points, interval_s=interval_s, offset_points=offset_points
@@ -3256,6 +3387,9 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         key = self._resolve_alias(alias)
         with self._alias_lock_output_off_first(key, self._write_all_outputs_off):
             entry = self._entry(key)  # under the lock: a replace may have just finished
+            # Not successful until verified: an exception below must not leave
+            # the result of an earlier shutdown in place.
+            self._last_shutdown[key] = ShutdownResult()
             installed = self._discovery.get(key, _AliasDiscovery()).channels
             # No error-queue I/O until the outputs are off: a slow or failing
             # SYST:ERR? must not delay OUTP OFF.

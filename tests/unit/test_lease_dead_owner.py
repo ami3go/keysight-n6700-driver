@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from keysight_n6700 import N6700
-from keysight_n6700.acquisition_lease import AcquisitionCoordinator
+from keysight_n6700.acquisition_lease import AcquisitionCoordinator, AcquisitionOwner
 from keysight_n6700.exceptions import DriverError, DriverResourceBusyError
 
 _JOIN_S = 5.0
@@ -284,3 +284,25 @@ def test_a_thread_python_did_not_start_is_never_presumed_dead() -> None:
     assert leases.adopt_abandoned("default") is None
     with pytest.raises(DriverResourceBusyError):
         leases.require_idle("default", "disconnect")
+
+
+def _lease_of_a_dead_thread_with_this_threads_id() -> AcquisitionCoordinator:
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join(_JOIN_S)
+    coordinator = AcquisitionCoordinator()
+    coordinator._owners["default"] = AcquisitionOwner(3, dead, threading.get_ident())
+    return coordinator
+
+
+@pytest.mark.parametrize("command", ["SENS:SWE:POIN 10,(@3)", "MEAS:VOLT? (@3)"])
+def test_typed_access_does_not_trust_a_reused_thread_id(command: str) -> None:
+    coordinator = _lease_of_a_dead_thread_with_this_threads_id()
+    with pytest.raises(DriverResourceBusyError, match=r"abort_digitize\(3\)"):
+        coordinator.require_typed_access("default", command)
+
+
+def test_acquisition_change_does_not_trust_a_reused_thread_id() -> None:
+    coordinator = _lease_of_a_dead_thread_with_this_threads_id()
+    with pytest.raises(DriverResourceBusyError, match=r"abort_digitize\(3\)"):
+        coordinator.require_no_acquisition_change("default", "restore")

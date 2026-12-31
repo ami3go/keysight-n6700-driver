@@ -18,6 +18,7 @@ from scpi_driver_core.scpi.parsers import parse_bool, parse_float, parse_int
 from ._translate import translated
 from .acquisition import AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, DigitizeTiming
 from .exceptions import (
+    OPERATOR_ACTION_REQUIRED,
     DriverArgumentValueError,
     DriverCommandRejectedError,
     DriverError,
@@ -120,8 +121,6 @@ class _DriverProtocol(Protocol):
 
     def write_scpi(self, command: str) -> None: ...
 
-    def operation_lock(self) -> AbstractContextManager[None]: ...
-
     def alias_lock(self) -> AbstractContextManager[bool]: ...
 
     def output_off_waiting(self) -> bool: ...
@@ -144,7 +143,7 @@ class _DriverProtocol(Protocol):
 
     def _discard_earlier_errors(self, operation: str) -> None: ...
 
-    def set_channel_enabled(self, channels: list[int], enabled: bool) -> None: ...
+    def _switch_channels_verified(self, channels: Sequence[int], enabled: bool) -> None: ...
 
     def _begin_digitize(self, channel: int) -> None: ...
 
@@ -404,6 +403,10 @@ class BaseChannel:
         """Revoke stale channel handles on rediscovery/disconnect."""
         self._discovery_valid = False
 
+    def _transient_in_progress(self) -> bool:
+        """Whether a transient is armed or running as far as this handle knows. No I/O."""
+        return False
+
     def _forget_profile(self, *, reset: bool = False) -> None:
         """Drop the cached LIST/ARB/STEP profile the instrument no longer holds.
 
@@ -500,7 +503,7 @@ class BaseChannel:
 
     def _set_enable_state_verified(self, enabled: bool) -> None:
         """Switch the output or load input and raise unless it reads back as requested."""
-        self._driver.set_channel_enabled([self.channel], enabled)
+        self._driver._switch_channels_verified([self.channel], enabled)
 
     def _configure_then_enable(
         self, program: Callable[[], None], *, enable: bool, verify: bool
@@ -517,42 +520,7 @@ class BaseChannel:
         refused (``LPDS-SAF-030``) and the output is switched off and verified,
         even one that was ON before the call.
         """
-        with self._channel_transaction():
-            try:
-                if enable:
-                    self._refuse_after_output_off()
-                program()
-                if verify or enable:
-                    self._driver.check_errors()
-                # Read after programming: a priority-mode change switches the output off.
-                was_on = enable and self._get_enable_state() is not False
-            except BaseException as primary:
-                self._note_live_output(primary)
-                raise
-            if not enable:
-                return
-            try:
-                # Refused under the client lock if an output-off went out first.
-                with self._driver.refusing_enables():
-                    self._set_enable_state_verified(True)
-                self._driver.check_errors()
-                # An output-off sent right after the enable is still waiting now.
-                self._refuse_after_output_off()
-            except BaseException as primary:
-                if was_on and not self._driver.output_off_waiting():
-                    self._note_live_output(primary)
-                else:
-                    self._switch_off_after_failed_enable(primary)
-                raise
-
-    def _refuse_after_output_off(self) -> None:
-        if self._driver.output_off_waiting():
-            raise DriverInterlockError(
-                f"channel {self.channel} was not left enabled: an emergency output-off "
-                "on this alias went out during the call and waits for it to end",
-                code="LPDS-SAF-030",
-                severity="high",
-            )
+        configure_then_enable([self], program, enable=enable, verify=verify)
 
     def _note_live_output(self, primary: BaseException) -> None:
         """Say on ``primary`` that the output is, or may be, ON; never switches it off."""
@@ -612,45 +580,131 @@ class BaseChannel:
         """Clear protection without allowing the clear operation to re-energize unexpectedly.
 
         ``force_output_off_first`` is retained for API compatibility. For safety,
-        version 0.6+ always commands OFF before clearing a latched protection.
+        version 0.6+ always commands OFF before clearing a latched protection,
+        and the clear is sent only once OFF has been read back.
+
+        The whole call holds the alias lock. ``restore_output=True`` follows the
+        rules of every checked enable: nothing is switched on over a queued SCPI
+        error, a failed enable is switched off again, and after an emergency
+        output-off during the call the output stays OFF (``LPDS-SAF-030``).
         """
         del force_output_off_first
-        before_prot = self.get_protection_status()
-        before_state = self._get_enable_state()
-        if before_state is not None:
-            self._set_enable_state(False)
-        self._write(f"OUTP:PROT:CLE {self._chan}")
+        with self._channel_transaction():
+            before_prot = self.get_protection_status()
+            before_state = self._get_enable_state()
+            if before_state is not None:
+                # The clear returns the output to its state before the fault, so
+                # it must be known to be OFF by then.
+                self._set_enable_state_verified(False)
+            self._write(f"OUTP:PROT:CLE {self._chan}")
 
-        if verify_cleared:
-            with translated(operation="clear_protection"):
-                poll_until(
-                    lambda: not self.get_protection_status().tripped,
-                    timeout_s=timeout_s,
-                    interval_s=0.05,
-                    description=f"channel {self.channel} protection cleared",
+            if verify_cleared:
+                with translated(operation="clear_protection"):
+                    poll_until(
+                        lambda: not self.get_protection_status().tripped,
+                        timeout_s=timeout_s,
+                        interval_s=0.05,
+                        description=f"channel {self.channel} protection cleared",
+                    )
+
+            restored = False
+            if restore_output and before_state:
+                self._configure_then_enable(lambda: None, enable=True, verify=True)
+                restored = True
+
+            after_prot = self.get_protection_status() if verify_cleared else before_prot
+            after_state = self._get_enable_state()
+            if restored and (after_state is not True or after_prot.tripped):
+                raise DriverOperationUncertainError(
+                    "output could not be confirmed active after protection clear",
+                    code="LPDS-STA-021",
                 )
-
-        restored = False
-        if restore_output and before_state:
-            self._driver.set_channel_enabled([self.channel], True)
-            restored = True
-
-        after_prot = self.get_protection_status() if verify_cleared else before_prot
-        after_state = self._get_enable_state()
-        if restored and (after_state is not True or after_prot.tripped):
-            raise DriverOperationUncertainError(
-                "output could not be confirmed active after protection clear",
-                code="LPDS-STA-021",
+            return ProtectionClearResult(
+                channel=self.channel,
+                protection_before=before_prot,
+                protection_after=after_prot,
+                output_state_before=before_state,
+                output_state_after=after_state,
+                restored_output=restored,
+                errors=tuple(self._driver.drain_errors()),
             )
-        return ProtectionClearResult(
-            channel=self.channel,
-            protection_before=before_prot,
-            protection_after=after_prot,
-            output_state_before=before_state,
-            output_state_after=after_state,
-            restored_output=restored,
-            errors=tuple(self._driver.drain_errors()),
-        )
+
+
+_TRANSIENT_IN_PROGRESS = frozenset({"armed", "ready", "triggered"})
+
+
+def _lost_transient_error(channel: int, output: str) -> DriverOperationUncertainError:
+    """The handle was revoked while its transient was armed or running."""
+    return DriverOperationUncertainError(
+        f"the handle of channel {channel} was revoked by a transport fault, a reconnect or a "
+        f"disconnect without a shutdown; its transient may still be running with the {output} ON",
+        details={"channel": channel},
+        recovery_action=OPERATOR_ACTION_REQUIRED,
+    )
+
+
+def configure_then_enable(
+    channels: Sequence[BaseChannel],
+    program: Callable[[], None],
+    *,
+    enable: bool,
+    verify: bool,
+    leave_live_on: bool = True,
+) -> None:
+    """:meth:`BaseChannel._configure_then_enable` for one or more channels of one alias.
+
+    All channels are enabled with one command. After a failure only those that
+    were OFF before it are switched off again; the error reports each channel.
+    ``leave_live_on=False`` switches off those that were already ON as well.
+    """
+    driver = channels[0]._driver
+
+    def refuse_after_output_off() -> None:
+        if driver.output_off_waiting():
+            numbers = ", ".join(str(item.channel) for item in channels)
+            raise DriverInterlockError(
+                f"channel {numbers} was not left enabled: an emergency output-off "
+                "on this alias went out during the call and waits for it to end",
+                code="LPDS-SAF-030",
+                severity="high",
+            )
+
+    with driver.alias_lock():
+        if enable:
+            # Another thread's capture refuses the enable: say so before any I/O.
+            numbers = ",".join(str(item.channel) for item in channels)
+            driver._require_digitize_access(f"OUTP ON,(@{numbers})")
+        try:
+            if enable:
+                refuse_after_output_off()
+            program()
+            if verify or enable:
+                driver.check_errors()
+            # Read after programming: a priority-mode change switches the output off.
+            were_on = [
+                item for item in channels if enable and item._get_enable_state() is not False
+            ]
+        except BaseException as primary:
+            for item in channels:
+                item._note_live_output(primary)
+            raise
+        if not enable:
+            return
+        try:
+            # Refused under the client lock if an output-off went out first.
+            with driver.refusing_enables():
+                driver._switch_channels_verified([item.channel for item in channels], True)
+            driver.check_errors()
+            # An output-off sent right after the enable is still waiting now.
+            refuse_after_output_off()
+        except BaseException as primary:
+            leave_on = were_on if leave_live_on and not driver.output_off_waiting() else []
+            for item in channels:
+                if item not in leave_on:
+                    item._switch_off_after_failed_enable(primary)
+            for item in leave_on:
+                item._note_live_output(primary)
+            raise
 
 
 class PowerSupplyChannel(_ProfileCodec, BaseChannel):
@@ -693,10 +747,18 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         self._transient_continuous = False
         self._transient_triggered_at: float | None = None
         self._sequence_step_base: int | None = None
+        self._transient_lost = False
+
+    def _transient_in_progress(self) -> bool:
+        return self._transient_state in _TRANSIENT_IN_PROGRESS
 
     def _invalidate_discovery(self) -> None:
         super()._invalidate_discovery()
         with self._transient_lock:
+            # Revoking the handle stops nothing on the instrument. "unknown":
+            # an abort was tried and failed.
+            if self._transient_state in {*_TRANSIENT_IN_PROGRESS, "unknown"}:
+                self._transient_lost = True
             self._transient_generation += 1
             self._transient_config = None
             self._transient_state = "unknown"
@@ -721,7 +783,17 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         self.set_output(False)
 
     def set_output(self, enabled: bool) -> None:
-        self._write(f"OUTP {format_bool(enabled)},{self._chan}")
+        """Switch the output on or off.
+
+        Switching on first checks the SCPI error queue, whatever the strict
+        error checking says, and reads the output back. If enabling an OFF
+        output fails, it is switched off again; one that was already ON stays
+        ON and the error says so. Switching off is a single ``OUTP OFF``.
+        """
+        if enabled:
+            self._configure_then_enable(lambda: None, enable=True, verify=True)
+        else:
+            self._write(f"OUTP OFF,{self._chan}")
 
     def get_output(self) -> bool:
         return self._query_bool(f"OUTP? {self._chan}")
@@ -751,10 +823,10 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"VOLT {voltage:.12g},{self._chan}")
             return
         range_value = format_numeric_param("voltage_range", voltage_range, minimum=0.0)
-        self._guard_range_change("VOLT", voltage_range, allow_output_glitch)
-        self._write(
-            f"VOLT:RANG {range_value},{self._chan};:VOLT {voltage:.12g},{self._chan}"
-        )
+        with self._guarded_range_change("VOLT", voltage_range, allow_output_glitch):
+            self._write(
+                f"VOLT:RANG {range_value},{self._chan};:VOLT {voltage:.12g},{self._chan}"
+            )
 
     def get_voltage_setpoint(self) -> float:
         return self._query_float(f"VOLT? {self._chan}")
@@ -772,13 +844,25 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._write(f"CURR {current:.12g},{self._chan}")
             return
         range_value = format_numeric_param("current_range", current_range, minimum=0.0)
-        self._guard_range_change("CURR", current_range, allow_output_glitch)
-        self._write(
-            f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
-        )
+        with self._guarded_range_change("CURR", current_range, allow_output_glitch):
+            self._write(
+                f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
+            )
 
     def get_current_limit(self) -> float:
         return self._query_float(f"CURR? {self._chan}")
+
+    @contextmanager
+    def _guarded_range_change(
+        self, subsystem: Literal["VOLT", "CURR"], value: float | str, allow_output_glitch: bool
+    ) -> Iterator[None]:
+        """Check a range change, then hold the alias until the block has written it.
+
+        Otherwise another thread could enable the output in between.
+        """
+        with self._channel_transaction():
+            self._guard_range_change(subsystem, value, allow_output_glitch)
+            yield
 
     def _guard_range_change(
         self, subsystem: Literal["VOLT", "CURR"], value: float | str, allow_output_glitch: bool
@@ -809,16 +893,16 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
     def set_voltage_range(
         self, value: float | str, *, allow_output_glitch: bool = False
     ) -> None:
-        self._guard_range_change("VOLT", value, allow_output_glitch)
         range_value = format_numeric_param("voltage_range", value, minimum=0.0)
-        self._write(f"VOLT:RANG {range_value},{self._chan}")
+        with self._guarded_range_change("VOLT", value, allow_output_glitch):
+            self._write(f"VOLT:RANG {range_value},{self._chan}")
 
     def set_current_range(
         self, value: float | str, *, allow_output_glitch: bool = False
     ) -> None:
-        self._guard_range_change("CURR", value, allow_output_glitch)
         range_value = format_numeric_param("current_range", value, minimum=0.0)
-        self._write(f"CURR:RANG {range_value},{self._chan}")
+        with self._guarded_range_change("CURR", value, allow_output_glitch):
+            self._write(f"CURR:RANG {range_value},{self._chan}")
 
     def get_voltage_range(self) -> float:
         return self._query_float(f"VOLT:RANG? {self._chan}")
@@ -1197,18 +1281,22 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         program: Callable[[], None],
         verify: Callable[[], _ConfigT],
     ) -> _ConfigT:
-        """Output-OFF guarded program/verify transaction with cleanup on failure."""
+        """Output-OFF guarded program/verify transaction with cleanup on failure.
+
+        The alias lock keeps other typed calls out. The core client lock is not
+        held: an emergency output-off for another channel must get in between
+        two commands.
+        """
         with self._channel_transaction(self._transient_lock):
-            with self._driver.operation_lock():
-                self._require_output_off_for_configuration()
-                try:
-                    self._invalidate_transient_tokens()
-                    self._prepare_transient_configuration()
-                    program()
-                    config = verify()
-                except BaseException as primary:
-                    self._configuration_failed(primary)
-                    raise
+            self._require_output_off_for_configuration()
+            try:
+                self._invalidate_transient_tokens()
+                self._prepare_transient_configuration()
+                program()
+                config = verify()
+            except BaseException as primary:
+                self._configuration_failed(primary)
+                raise
             self._transient_config = config
             self._transient_mode = mode
             self._transient_state = "configured"
@@ -2512,6 +2600,8 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             raise DriverPreconditionError("stale or foreign voltage-transient token")
 
     def _require_not_superseded(self, token: VoltageTransientToken) -> None:
+        if self._transient_lost:
+            raise _lost_transient_error(self.channel, "output")
         if token.generation != self._transient_generation:
             raise DriverOperationUncertainError(
                 "voltage transient was aborted or reconfigured while waiting",
@@ -2563,8 +2653,9 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
                 )
         except BaseException as primary:
             # A superseded generation was already aborted by someone else;
-            # aborting again could cancel a newer arm.
-            if token.generation == self._transient_generation:
+            # aborting again could cancel a newer arm. A lost handle sends
+            # nothing, but the failed cleanup belongs in the error.
+            if token.generation == self._transient_generation or self._transient_lost:
                 self._cleanup_failed_voltage_transient(primary)
             raise
 
@@ -2761,7 +2852,10 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         ``INIT:CONT:TRAN OFF`` + ``ABOR:TRAN`` + ``OUTP OFF`` and leaves the
         channel in the ``'unknown'`` state: a failed write is not proof the
         output is off, so the original error is re-raised with the cleanup
-        outcome attached and nothing is retried.  ``poll_interval_s`` is capped
+        outcome attached and nothing is retried.  The same goes for a fault in
+        another thread's call and for a disconnect without a shutdown: they
+        revoke this channel handle but do not stop the run, so the call raises
+        and never reports ``'superseded'``.  ``poll_interval_s`` is capped
         at ``maximum_runtime_s``; each poll issues three queries.  The shared
         session lock is never held across polls.
         """
@@ -2793,7 +2887,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         try:
             while True:
                 elapsed = monotonic() - started
-                if token.generation != self._transient_generation:
+                if token.generation != self._transient_generation and not self._transient_lost:
                     reason = "superseded"
                     break
                 status = self._token_status(token)
@@ -2818,7 +2912,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
                 return SupervisedTransientResult(
                     self.channel, "superseded", monotonic() - started, False, False, None
                 )
-            if token.generation == self._transient_generation:
+            if token.generation == self._transient_generation or self._transient_lost:
                 self._supervisor_emergency_stop(primary)
             raise
         return self._finish_supervised_run(
@@ -2843,6 +2937,10 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         # Held across the generation check and the abort so a concurrent
         # re-arm cannot slip in between and be cancelled by this stop.
         with self._channel_transaction(self._transient_lock):
+            if self._transient_lost:
+                lost = _lost_transient_error(self.channel, "output")
+                self._supervisor_emergency_stop(lost)
+                raise lost
             if token.generation != self._transient_generation:
                 return SupervisedTransientResult(
                     self.channel, "superseded", elapsed_s, False, False, None
@@ -2986,10 +3084,10 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
-            self._guard_range_change("CURR", current_range, allow_output_glitch)
-            self._write(
-                f"CURR:RANG {range_value},{self._chan};:CURR:LIM {current:.12g},{self._chan}"
-            )
+            with self._guarded_range_change("CURR", current_range, allow_output_glitch):
+                self._write(
+                    f"CURR:RANG {range_value},{self._chan};:CURR:LIM {current:.12g},{self._chan}"
+                )
         else:
             self._write(f"CURR:LIM {current:.12g},{self._chan}")
 
@@ -3013,10 +3111,10 @@ class SMUChannel(PowerSupplyChannel):
         )
         if current_range is not None:
             range_value = format_numeric_param("current_range", current_range, minimum=0.0)
-            self._guard_range_change("CURR", current_range, allow_output_glitch)
-            self._write(
-                f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
-            )
+            with self._guarded_range_change("CURR", current_range, allow_output_glitch):
+                self._write(
+                    f"CURR:RANG {range_value},{self._chan};:CURR {current:.12g},{self._chan}"
+                )
         else:
             self._write(f"CURR {current:.12g},{self._chan}")
 
@@ -3159,24 +3257,43 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         self._profile_config: LoadProfileConfiguration | None = None
         self._profile_trigger_source = "bus"
         self._profile_triggered_at: float | None = None
+        self._profile_lost = False
 
     def _invalidate_discovery(self) -> None:
         super()._invalidate_discovery()
         with self._profile_lock:
+            # See PowerSupplyChannel._invalidate_discovery().
+            if self._profile_state in {*_TRANSIENT_IN_PROGRESS, "unknown"}:
+                self._profile_lost = True
             self._profile_generation += 1
             self._profile_config = None
             self._profile_state = "unknown"
+
+    def _transient_in_progress(self) -> bool:
+        return self._profile_state in _TRANSIENT_IN_PROGRESS
 
     def _forget_profile(self, *, reset: bool = False) -> None:
         with self._profile_lock:
             if reset:
                 self._profile_trigger_source = "bus"
+                # No capture is held here: the lease refuses *RST and *TST?.
+                self._forget_digitize_configuration()
+                self._digitize_previous_sense = None
+                self._digitize_previous_format = None
             if self._profile_config is None:
                 return
             self._profile_generation += 1
             self._profile_config = None
             self._profile_state = "unknown"
             self._profile_triggered_at = None
+
+    def _forget_digitize_configuration(self) -> None:
+        """The sweep settings are about to change or have changed: arming needs a new configure."""
+        self._digitize_function = None
+        self._digitize_interval_s = None
+        self._digitize_offset_points = None
+        self._digitize_timing = None
+        self._acquisition.forget()
 
     @property
     def digitize_status(self) -> AcquisitionSnapshot:
@@ -3252,15 +3369,6 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
 
     def _set_enable_state(self, enabled: bool) -> None:
         self._write_input(enabled)
-
-    def _set_enable_state_verified(self, enabled: bool) -> None:
-        super()._set_enable_state_verified(enabled)
-        # The driver reads back only OUTP, not the simulated load's own input command.
-        if self._is_sim and self.get_input() is not enabled:
-            raise DriverOperationUncertainError(
-                f"channel {self.channel} load input did not switch {format_bool(enabled)}",
-                code="LPDS-STA-020",
-            )
 
     def set_load_mode(self, mode: Literal["cc", "cv", "cr", "cp"]) -> None:
         """Select the load's priority mode.
@@ -3692,26 +3800,29 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         program: Callable[[], None],
         verify: Callable[[float | None], LoadProfileConfiguration],
     ) -> LoadProfileConfiguration:
-        """Input-OFF guarded program/verify transaction with cleanup on failure."""
+        """Input-OFF guarded program/verify transaction with cleanup on failure.
+
+        Holds the alias lock but not the core client lock, see
+        :meth:`PowerSupplyChannel._run_configuration`.
+        """
         with self._channel_transaction(self._profile_lock):
-            with self._driver.operation_lock():
-                # Checked before any write: a refused call must not abort a
-                # profile that is already running on an energized input.
-                if self.get_input():
-                    raise DriverPreconditionError(
-                        "load profiles must be configured while the input is OFF"
-                    )
-                limit = self._check_load_envelope(mode, low, high, maximum_current_a)
-                try:
-                    self._profile_generation += 1
-                    self._stop_profile_system()
-                    for scpi in self._PROFILE_SCPI:
-                        self._write(f"{scpi}:MODE FIX,{self._chan}")
-                    program()
-                    config = verify(limit)
-                except BaseException as primary:
-                    self._profile_configuration_failed(primary)
-                    raise
+            # Checked before any write: a refused call must not abort a
+            # profile that is already running on an energized input.
+            if self.get_input():
+                raise DriverPreconditionError(
+                    "load profiles must be configured while the input is OFF"
+                )
+            limit = self._check_load_envelope(mode, low, high, maximum_current_a)
+            try:
+                self._profile_generation += 1
+                self._stop_profile_system()
+                for scpi in self._PROFILE_SCPI:
+                    self._write(f"{scpi}:MODE FIX,{self._chan}")
+                program()
+                config = verify(limit)
+            except BaseException as primary:
+                self._profile_configuration_failed(primary)
+                raise
             self._profile_config = config
             self._profile_state = "configured"
             return config
@@ -4093,6 +4204,8 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             raise DriverPreconditionError("stale or foreign load-transient token")
 
     def _require_profile_not_superseded(self, token: LoadTransientToken) -> None:
+        if self._profile_lost:
+            raise _lost_transient_error(self.channel, "load input")
         if token.generation != self._profile_generation:
             raise DriverOperationUncertainError(
                 "load transient was aborted or reconfigured while waiting",
@@ -4147,8 +4260,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
                 poll_until(predicate, timeout_s=timeout_s, interval_s=poll_interval_s, description=description)
         except BaseException as primary:
             # A superseded generation was already aborted; aborting again
-            # could cancel a newer arm.
-            if token.generation == self._profile_generation:
+            # could cancel a newer arm. A lost handle sends nothing, but the
+            # failed cleanup belongs in the error.
+            if token.generation == self._profile_generation or self._profile_lost:
                 self._cleanup_failed_load_transient(primary)
             raise
 
@@ -4627,7 +4741,9 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         where the module measures both simultaneously). Not allowed while a
         capture is configured or in flight, and not while any capture on this
         mainframe is held (completed but not yet fetched or aborted): it is
-        not known whether a sweep change keeps that buffer (#102).
+        not known whether a sweep change keeps that buffer (#102). Afterwards
+        the digitizer must be configured again before it can be armed, and an
+        already fetched capture cannot be fetched again.
         """
         self._require_digitizing()
         self._acquisition.require(
@@ -4645,6 +4761,8 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
             points=1024,
             offset_points=0,
         )
+        # Before the writes: a restore that fails half-way changes the sweep too.
+        self._forget_digitize_configuration()
         actual = self._write_sense_state(target)
         self._driver.check_errors()
         # The instrument may round TINT to its active resolution (RES20/RES40).
