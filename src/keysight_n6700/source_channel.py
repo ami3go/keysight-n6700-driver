@@ -675,7 +675,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             self._transient_state = "configured"
             return config
 
-    def _cleanup_failed_voltage_transient(self, primary: BaseException) -> None:
+    def _cleanup_failed_transient(self, primary: BaseException) -> None:
         """Preserve a wait failure while recording best-effort abort outcome."""
         try:
             self.abort_voltage_transient()
@@ -1944,7 +1944,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
                     self._write(f"INIT:TRAN {self._chan}")
                 self._driver.check_errors()
             except BaseException as primary:
-                self._cleanup_failed_voltage_transient(primary)
+                self._cleanup_failed_transient(primary)
                 raise
             return token
 
@@ -2029,7 +2029,7 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
             # aborting again could cancel a newer arm. A lost handle sends
             # nothing, but the failed cleanup belongs in the error.
             if token.generation == self._transient_generation or self._transient_lost:
-                self._cleanup_failed_voltage_transient(primary)
+                self._cleanup_failed_transient(primary)
             raise
 
     def wait_voltage_transient_ready(

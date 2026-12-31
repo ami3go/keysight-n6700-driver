@@ -68,41 +68,41 @@ class ElectronicLoadChannel(_LoadDigitizer):
 
     def __init__(self, driver: _DriverProtocol, channel: int, capabilities: ChannelCapabilities) -> None:
         super().__init__(driver, channel, capabilities)
-        self._profile_lock = threading.RLock()
-        self._profile_generation = 0
-        self._profile_state = "idle"
-        self._profile_config: LoadProfileConfiguration | None = None
-        self._profile_trigger_source = "bus"
-        self._profile_triggered_at: float | None = None
-        self._profile_lost = False
+        self._transient_lock = threading.RLock()
+        self._transient_generation = 0
+        self._transient_state = "idle"
+        self._transient_config: LoadProfileConfiguration | None = None
+        self._transient_trigger_source = "bus"
+        self._transient_triggered_at: float | None = None
+        self._transient_lost = False
 
     def _invalidate_discovery(self) -> None:
         super()._invalidate_discovery()
-        with self._profile_lock:
+        with self._transient_lock:
             # See PowerSupplyChannel._invalidate_discovery().
-            if self._profile_state in {*_TRANSIENT_IN_PROGRESS, "unknown"}:
-                self._profile_lost = True
-            self._profile_generation += 1
-            self._profile_config = None
-            self._profile_state = "unknown"
+            if self._transient_state in {*_TRANSIENT_IN_PROGRESS, "unknown"}:
+                self._transient_lost = True
+            self._transient_generation += 1
+            self._transient_config = None
+            self._transient_state = "unknown"
 
     def _transient_in_progress(self) -> bool:
-        return self._profile_state in _TRANSIENT_IN_PROGRESS
+        return self._transient_state in _TRANSIENT_IN_PROGRESS
 
     def _forget_profile(self, *, reset: bool = False) -> None:
-        with self._profile_lock:
+        with self._transient_lock:
             if reset:
-                self._profile_trigger_source = "bus"
+                self._transient_trigger_source = "bus"
                 # No capture is held here: the lease refuses *RST and *TST?.
                 self._forget_digitize_configuration()
                 self._digitize_previous_sense = None
                 self._digitize_previous_format = None
-            if self._profile_config is None:
+            if self._transient_config is None:
                 return
-            self._profile_generation += 1
-            self._profile_config = None
-            self._profile_state = "unknown"
-            self._profile_triggered_at = None
+            self._transient_generation += 1
+            self._transient_config = None
+            self._transient_state = "unknown"
+            self._transient_triggered_at = None
 
     def input_on(self) -> None:
         """Switch the input on; see :meth:`set_input`."""
@@ -168,8 +168,8 @@ class ElectronicLoadChannel(_LoadDigitizer):
             self._write(f"SIM:LOAD:MODE {mode.upper()},{self._chan}")
             return
         command = f"FUNC {self._MODE_TO_SCPI[mode]},{self._chan}"
-        with self._channel_transaction(self._profile_lock):
-            config = self._profile_config
+        with self._channel_transaction(self._transient_lock):
+            config = self._transient_config
             # A profile is only accepted in its own priority mode, so
             # selecting that mode again is not a switch.
             if config is not None and config.mode == mode:
@@ -499,7 +499,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
             )
         return bound
 
-    def _check_profile_errors(self, feature: str) -> None:
+    def _check_transient_errors(self, feature: str) -> None:
         """Map "feature absent" SCPI errors to a clean unsupported-operation error."""
         try:
             self._driver.check_errors()
@@ -553,9 +553,9 @@ class ElectronicLoadChannel(_LoadDigitizer):
                 self._write(command)
             except BaseException as cleanup_error:
                 failures.append(f"{command}: {type(cleanup_error).__name__}: {cleanup_error}")
-        self._profile_generation += 1
-        self._profile_state = "unknown"
-        self._profile_config = None
+        self._transient_generation += 1
+        self._transient_state = "unknown"
+        self._transient_config = None
         outcome = "cleanup completed" if not failures else "cleanup failures: " + "; ".join(failures)
         if isinstance(primary, DriverError):
             primary.details["load_profile_configuration_cleanup"] = outcome
@@ -576,7 +576,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
         Holds the alias lock but not the core client lock, see
         :meth:`PowerSupplyChannel._run_configuration`.
         """
-        with self._channel_transaction(self._profile_lock):
+        with self._channel_transaction(self._transient_lock):
             # Checked before any write: a refused call must not abort a
             # profile that is already running on an energized input.
             if self.get_input():
@@ -585,7 +585,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
                 )
             limit = self._check_load_envelope(mode, low, high, maximum_current_a)
             try:
-                self._profile_generation += 1
+                self._transient_generation += 1
                 self._stop_profile_system()
                 for scpi in self._PROFILE_SCPI:
                     self._write(f"{scpi}:MODE FIX,{self._chan}")
@@ -594,8 +594,8 @@ class ElectronicLoadChannel(_LoadDigitizer):
             except BaseException as primary:
                 self._profile_configuration_failed(primary)
                 raise
-            self._profile_config = config
-            self._profile_state = "configured"
+            self._transient_config = config
+            self._transient_state = "configured"
             return config
 
     def configure_load_list(
@@ -649,7 +649,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
             self._write(f"LIST:STEP {step_mode.upper()},{self._chan}")
             self._write(f"LIST:TERM:LAST {format_bool(terminate_last)},{self._chan}")
             self._write(f"{scpi}:MODE LIST,{self._chan}")
-            self._check_profile_errors(f"load {mode} LIST")
+            self._check_transient_errors(f"load {mode} LIST")
 
         def verify(limit: float | None) -> LoadProfileConfiguration:
             level_readback = self._parse_csv_floats(self._query(f"LIST:{scpi}? {self._chan}"), label)
@@ -756,7 +756,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
             self._write(f"ARB:COUN {repeat_scpi(repeat)},{self._chan}")
             self._write(f"ARB:TERM:LAST {format_bool(terminate_last)},{self._chan}")
             self._write(f"{scpi}:MODE ARB,{self._chan}")
-            self._check_profile_errors(f"load {mode} ARB")
+            self._check_transient_errors(f"load {mode} ARB")
 
         def verify(limit: float | None) -> LoadProfileConfiguration:
             level_readback = self._parse_csv_floats(
@@ -840,7 +840,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
             self._write(f"ARB:COUN {repeat_scpi(repeat)},{self._chan}")
             self._write(f"ARB:TERM:LAST {format_bool(terminate_last)},{self._chan}")
             self._write(f"{scpi}:MODE ARB,{self._chan}")
-            self._check_profile_errors(f"load {mode} constant-dwell ARB")
+            self._check_transient_errors(f"load {mode} constant-dwell ARB")
 
         def verify(limit: float | None) -> LoadProfileConfiguration:
             level_readback = self._parse_csv_floats(
@@ -882,7 +882,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
 
     def _profile_trigger_commands(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Source queries for the configured kind: LIST per channel, ARB also mainframe-wide."""
-        config = self._profile_config
+        config = self._transient_config
         channel_query = f"TRIG:TRAN:SOUR? {self._chan}"
         if config is not None and config.kind != "list":
             return ("TRIG:TRAN:SOUR", "TRIG:ARB:SOUR"), (channel_query, "TRIG:ARB:SOUR?")
@@ -897,10 +897,10 @@ class ElectronicLoadChannel(_LoadDigitizer):
         """
         if source not in {"bus", "external"}:
             raise DriverArgumentValueError("source must be 'bus' or 'external'")
-        with self._channel_transaction(self._profile_lock):
-            if self._profile_config is None:
+        with self._channel_transaction(self._transient_lock):
+            if self._transient_config is None:
                 raise DriverPreconditionError("configure a load LIST/ARB profile first")
-            if self._profile_state in {"armed", "ready", "triggered"}:
+            if self._transient_state in {"armed", "ready", "triggered"}:
                 raise DriverPreconditionError(
                     "load transient trigger source cannot change while a profile is armed"
                 )
@@ -913,7 +913,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
             for query in queries:
                 if not self._query(query).strip().upper().startswith(expected):
                     raise DriverOperationUncertainError(f"{query} readback mismatch")
-            self._profile_trigger_source = source
+            self._transient_trigger_source = source
 
     def _read_profile_trigger_source(self) -> Literal["bus", "external"]:
         # The instrument, not the cached default, decides what INIT:TRAN waits for.
@@ -929,14 +929,14 @@ class ElectronicLoadChannel(_LoadDigitizer):
                 f"load profile trigger sources read {sorted(readbacks)}; "
                 "call configure_load_transient_trigger() first"
             )
-        self._profile_trigger_source = source
+        self._transient_trigger_source = source
         return source
 
     def arm_load_transient(self) -> LoadTransientToken:
         """Arm the configured profile with ``INIT:TRAN``; the input must already be ON."""
-        with self._channel_transaction(self._profile_lock):
-            config = self._profile_config
-            if config is None or self._profile_state not in {"configured", "complete", "aborted"}:
+        with self._channel_transaction(self._transient_lock):
+            config = self._transient_config
+            if config is None or self._transient_state not in {"configured", "complete", "aborted"}:
                 raise DriverPreconditionError("a verified load LIST/ARB must be configured first")
             if not self.get_input():
                 raise DriverPreconditionError("load input must be ON before arming a profile")
@@ -945,17 +945,17 @@ class ElectronicLoadChannel(_LoadDigitizer):
                 raise DriverPreconditionError(
                     "LIST step_mode 'once' requires the 'external' transient trigger source"
                 )
-            self._profile_generation += 1
-            token = LoadTransientToken(self.channel, self._profile_generation)
-            self._profile_state = "armed"
-            self._profile_triggered_at = None
+            self._transient_generation += 1
+            token = LoadTransientToken(self.channel, self._transient_generation)
+            self._transient_state = "armed"
+            self._transient_triggered_at = None
             try:
                 if source == "external":
-                    self._clear_profile_event_latch()
+                    self._clear_transient_event_latch()
                 self._write(f"INIT:TRAN {self._chan}")
                 self._driver.check_errors()
             except BaseException as primary:
-                self._cleanup_failed_load_transient(primary)
+                self._cleanup_failed_transient(primary)
                 raise
             return token
 
@@ -963,60 +963,60 @@ class ElectronicLoadChannel(_LoadDigitizer):
         # Reading the Operation Event register clears it.
         return self._parse_integer(self._query(f"STAT:OPER:EVEN? {self._chan}"), "operation event")
 
-    def _clear_profile_event_latch(self) -> None:
+    def _clear_transient_event_latch(self) -> None:
         """Latch TRAN_active rising edges so a fast external run is not missed."""
         ptr = self._parse_integer(self._query(f"STAT:OPER:PTR? {self._chan}"), "operation PTR filter")
         if not ptr & self._TRANSIENT_ACTIVE:
             self._write(f"STAT:OPER:PTR {ptr | self._TRANSIENT_ACTIVE},{self._chan}")
         self._read_operation_event()
 
-    def _require_profile_token(self, token: LoadTransientToken) -> None:
-        if token.channel != self.channel or token.generation != self._profile_generation:
+    def _require_transient_token(self, token: LoadTransientToken) -> None:
+        if token.channel != self.channel or token.generation != self._transient_generation:
             raise DriverPreconditionError("stale or foreign load-transient token")
 
-    def _require_profile_not_superseded(self, token: LoadTransientToken) -> None:
-        if self._profile_lost:
+    def _require_not_superseded(self, token: LoadTransientToken) -> None:
+        if self._transient_lost:
             raise _lost_transient_error(self.channel, "load input")
-        if token.generation != self._profile_generation:
+        if token.generation != self._transient_generation:
             raise DriverOperationUncertainError(
                 "load transient was aborted or reconfigured while waiting",
                 details={
                     "load_transient_generation": token.generation,
-                    "current_generation": self._profile_generation,
+                    "current_generation": self._transient_generation,
                 },
             )
 
     def get_load_transient_status(self) -> LoadTransientStatus:
         raw = self._parse_integer(self._query(f"STAT:OPER:COND? {self._chan}"), "operation status")
-        config = self._profile_config
+        config = self._transient_config
         return LoadTransientStatus(
             channel=self.channel,
             kind=config.kind if config is not None else None,
             mode=config.mode if config is not None else None,
-            state=self._profile_state,  # type: ignore[arg-type]
-            generation=self._profile_generation,
-            trigger_source=self._profile_trigger_source,  # type: ignore[arg-type]
+            state=self._transient_state,  # type: ignore[arg-type]
+            generation=self._transient_generation,
+            trigger_source=self._transient_trigger_source,  # type: ignore[arg-type]
             operation_status=raw,
             waiting_for_trigger=bool(raw & self._WTG_TRANSIENT),
             transient_active=bool(raw & self._TRANSIENT_ACTIVE),
         )
 
-    def _cleanup_failed_load_transient(self, primary: BaseException) -> None:
+    def _cleanup_failed_transient(self, primary: BaseException) -> None:
         """Preserve a wait failure while recording best-effort abort outcome."""
         try:
             self.abort_load_transient()
         except Exception as cleanup_error:
-            self._profile_state = "unknown"
+            self._transient_state = "unknown"
             outcome = f"abort_failed: {type(cleanup_error).__name__}: {cleanup_error}"
         else:
             outcome = "aborted"
         if isinstance(primary, DriverError):
             primary.details["load_transient_cleanup"] = outcome
-            primary.details["load_transient_generation"] = self._profile_generation
+            primary.details["load_transient_generation"] = self._transient_generation
         if hasattr(primary, "add_note"):
             primary.add_note(f"load transient cleanup: {outcome}")
 
-    def _poll_profile(
+    def _poll_transient(
         self,
         token: LoadTransientToken,
         predicate: Callable[[], bool],
@@ -1033,8 +1033,8 @@ class ElectronicLoadChannel(_LoadDigitizer):
             # A superseded generation was already aborted; aborting again
             # could cancel a newer arm. A lost handle sends nothing, but the
             # failed cleanup belongs in the error.
-            if token.generation == self._profile_generation or self._profile_lost:
-                self._cleanup_failed_load_transient(primary)
+            if token.generation == self._transient_generation or self._transient_lost:
+                self._cleanup_failed_transient(primary)
             raise
 
     def wait_load_transient_ready(
@@ -1050,16 +1050,16 @@ class ElectronicLoadChannel(_LoadDigitizer):
         running profile or a latched TRAN_active edge also ends the wait and
         the state advances to ``'triggered'``.
         """
-        with self._profile_lock:
-            self._require_profile_token(token)
-            if self._profile_state != "armed":
+        with self._transient_lock:
+            self._require_transient_token(token)
+            if self._transient_state != "armed":
                 raise DriverPreconditionError("load transient is not armed")
-            external = self._profile_trigger_source == "external"
+            external = self._transient_trigger_source == "external"
         last: LoadTransientStatus | None = None
 
         def predicate() -> bool:
             nonlocal last
-            self._require_profile_not_superseded(token)
+            self._require_not_superseded(token)
             last = self.get_load_transient_status()
             if last.waiting_for_trigger or not external:
                 return last.waiting_for_trigger
@@ -1067,7 +1067,7 @@ class ElectronicLoadChannel(_LoadDigitizer):
                 return True
             return bool(self._read_operation_event() & self._TRANSIENT_ACTIVE)
 
-        self._poll_profile(
+        self._poll_transient(
             token,
             predicate,
             operation="wait_load_transient_ready",
@@ -1075,27 +1075,27 @@ class ElectronicLoadChannel(_LoadDigitizer):
             timeout_s=timeout_s,
             poll_interval_s=poll_interval_s,
         )
-        with self._profile_lock:
-            self._require_profile_not_superseded(token)
+        with self._transient_lock:
+            self._require_not_superseded(token)
             waiting = last is not None and last.waiting_for_trigger
-            self._profile_state = "ready" if waiting else "triggered"
+            self._transient_state = "ready" if waiting else "triggered"
         return self.get_load_transient_status()
 
     def trigger_load_transient(self, token: LoadTransientToken) -> None:
         """Send the channel-scoped software trigger ``TRIG:TRAN``, never ``*TRG``."""
-        with self._channel_transaction(self._profile_lock):
-            self._require_profile_token(token)
-            if self._profile_state != "ready":
+        with self._channel_transaction(self._transient_lock):
+            self._require_transient_token(token)
+            if self._transient_state != "ready":
                 raise DriverPreconditionError("wait_load_transient_ready() must succeed before triggering")
-            if self._profile_trigger_source != "bus":
+            if self._transient_trigger_source != "bus":
                 raise DriverPreconditionError("software trigger requires trigger source 'bus'")
             self._write(f"TRIG:TRAN {self._chan}")
             self._driver.check_errors()
-            self._profile_triggered_at = monotonic()
-            self._profile_state = "triggered"
+            self._transient_triggered_at = monotonic()
+            self._transient_state = "triggered"
 
-    def _default_profile_timeout_s(self) -> float:
-        config = self._profile_config
+    def _default_complete_timeout_s(self) -> float:
+        config = self._transient_config
         duration = config.duration_s if config is not None else 0.0
         return duration * (1.0 + self._COMPLETE_TIMEOUT_MARGIN_FRACTION) + self._COMPLETE_TIMEOUT_MARGIN_S
 
@@ -1107,24 +1107,24 @@ class ElectronicLoadChannel(_LoadDigitizer):
         poll_interval_s: float = 0.01,
     ) -> LoadTransientStatus:
         """Wait for a clean completion; the idle bits also follow protection or input OFF."""
-        with self._profile_lock:
-            self._require_profile_token(token)
-            config = self._profile_config
-            if self._profile_state not in {"ready", "triggered"}:
+        with self._transient_lock:
+            self._require_transient_token(token)
+            config = self._transient_config
+            if self._transient_state not in {"ready", "triggered"}:
                 raise DriverPreconditionError("load transient is not armed/triggered")
             if config is not None and math.isinf(config.duration_s):
                 raise DriverPreconditionError(
                     "an infinitely repeating profile never completes; stop it with abort_load_transient()"
                 )
             if timeout_s is None:
-                timeout_s = self._default_profile_timeout_s()
+                timeout_s = self._default_complete_timeout_s()
 
         def predicate() -> bool:
-            self._require_profile_not_superseded(token)
+            self._require_not_superseded(token)
             status = self.get_load_transient_status()
             return not status.waiting_for_trigger and not status.transient_active
 
-        self._poll_profile(
+        self._poll_transient(
             token,
             predicate,
             operation="wait_load_transient_complete",
@@ -1132,8 +1132,8 @@ class ElectronicLoadChannel(_LoadDigitizer):
             timeout_s=timeout_s,
             poll_interval_s=poll_interval_s,
         )
-        with self._channel_transaction(self._profile_lock):
-            self._require_profile_not_superseded(token)
+        with self._channel_transaction(self._transient_lock):
+            self._require_not_superseded(token)
             try:
                 self._driver.check_errors()
                 protection = self.get_protection_status()
@@ -1149,22 +1149,22 @@ class ElectronicLoadChannel(_LoadDigitizer):
                         details={"protection_raw_status": protection.raw_status, "input_on": input_on},
                     )
             except BaseException:
-                self._profile_state = "unknown"
+                self._transient_state = "unknown"
                 raise
-            self._profile_state = "complete"
+            self._transient_state = "complete"
         return self.get_load_transient_status()
 
     def abort_load_transient(self) -> None:
         """Return the transient system to idle; the profile stays configured for re-arming."""
-        with self._channel_transaction(self._profile_lock):
-            self._profile_generation += 1
+        with self._channel_transaction(self._transient_lock):
+            self._transient_generation += 1
             try:
                 self._stop_profile_system()
                 self._driver.check_errors()
             except BaseException:
-                self._profile_state = "unknown"
+                self._transient_state = "unknown"
                 raise
-            self._profile_state = "aborted"
+            self._transient_state = "aborted"
 
     def _emergency_abort_load_transient(self, *, checked: bool = True) -> None:
         """Send only ``INIT:CONT:TRAN OFF`` and ``ABOR:TRAN`` for shutdown.
@@ -1177,23 +1177,23 @@ class ElectronicLoadChannel(_LoadDigitizer):
         """
         if self._is_sim or not self.capabilities.supports_list_mode:
             return
-        self._profile_generation += 1
+        self._transient_generation += 1
         try:
             try:
                 self._write(f"INIT:CONT:TRAN OFF,{self._chan}", checked=checked)
             finally:
                 self._write(f"ABOR:TRAN {self._chan}", checked=checked)
         except BaseException:
-            self._profile_state = "unknown"
+            self._transient_state = "unknown"
             raise
-        self._profile_state = "aborted"
+        self._transient_state = "aborted"
 
     def clear_load_profile(self) -> None:
         """Abort and return every load quantity to FIX (no LIST/ARB left selected)."""
-        with self._channel_transaction(self._profile_lock):
+        with self._channel_transaction(self._transient_lock):
             self.abort_load_transient()
             for scpi in self._PROFILE_SCPI:
                 self._write(f"{scpi}:MODE FIX,{self._chan}")
             self._driver.check_errors()
-            self._profile_config = None
-            self._profile_state = "idle"
+            self._transient_config = None
+            self._transient_state = "idle"

@@ -57,12 +57,12 @@ lock. `_registry_lock` is a leaf that may be taken at any point.
   operations on that alias, and may be held across instrument I/O. Never hold the
   locks of two aliases at once: `connect()` refuses it (`LPDS-STA-009`).
   Disconnect and shutdown do not check, because refusing would leave outputs on.
-- **Channel locks** (`_transient_lock` on source/SMU channels, `_profile_lock` on
-  loads): guard a channel's LIST/ARB/STEP state. A block that performs I/O must
-  use `_channel_transaction()`, which takes the alias lock first. Taking the
-  channel lock alone is only allowed for a block that performs no I/O. Teardown,
-  rediscovery and terminal faults take the channel locks while they hold the alias
-  lock, so the opposite order deadlocks.
+- **Channel locks** (`_transient_lock` on source, SMU and load channels): guard
+  a channel's LIST/ARB/STEP state. A block that performs I/O must use
+  `_channel_transaction()`, which takes the alias lock first. Taking the channel
+  lock alone is only allowed for a block that performs no I/O. Teardown,
+  rediscovery and terminal faults take the channel locks while they hold the
+  alias lock, so the opposite order deadlocks.
 - **`_registry_lock`**: a leaf lock guarding the alias maps. Never take an alias
   lock or perform instrument I/O while holding it, so one slow or unreachable
   instrument cannot block another alias.
