@@ -57,6 +57,12 @@
   the confirmation: if the shutdown cannot be verified afterwards, a disconnect
   raises and a replacement logs an error. `disconnect_all()` closes its sessions
   one after the other, so this applies to each session when its turn comes.
+- `connect(replace=True)` touches the existing session only after the new one has
+  opened and identified itself. A replacement that cannot open (unreachable host,
+  missing PyVISA, busy VISA resource, wrong instrument) sends nothing to the
+  existing session: its outputs stay as they are and the alias stays connected.
+  A replacement that does open switches the old session's outputs off (unless the
+  shutdown on disconnect is off) before the new session is published.
 - `n6700ctl` changes only the channels a command targets: closing its session
   does not switch off other channels, even when connecting fails. Only
   `shutdown-all` and `output-off` on all channels (its default) keep the

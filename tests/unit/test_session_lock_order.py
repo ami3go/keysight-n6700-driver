@@ -99,7 +99,8 @@ def test_slow_open_does_not_block_other_aliases(
 
     def use_other_alias() -> None:
         drv.connect(connection_type="simulated", alias="other")
-        assert drv.list_connected_aliases() == ["other"]  # "slow" is not published yet
+        # The new "slow" is not published yet; a replaced one still is (#101).
+        assert drv.list_connected_aliases() == (["other", "slow"] if replacing else ["other"])
         drv.export_diagnostics()
         drv.disconnect("other")
 

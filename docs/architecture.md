@@ -64,8 +64,21 @@ lock. `_registry_lock` is a leaf that may be taken at any point.
   instrument cannot block another alias.
 
 `connect(replace=True)` builds the new, unopened session before it waits for the alias, so invalid
-arguments or an active acquisition are rejected with the old session untouched.
-Only then is the old session shut down and closed, and the new one opened.
+arguments are rejected with the old session untouched. A digitizer capture held on the old session
+is then refused without I/O (`_precheck_session_replacement()`), before the new transport opens.
+Next the new session is opened and its identity checked, still without the alias lock and without
+publishing it, so the old session stays usable meanwhile. If that open fails (unreachable host,
+missing PyVISA, busy or locked VISA resource, rejected `*IDN?`) the new transport is closed and the
+old session is left published and untouched: nothing was sent to it (#101). Only after a successful
+open does the replacement wait for the alias (`_teardown_lock()`), repeat the capture check under
+the lock, shut down and close the old session and publish the new one. A capture that starts during
+the open still refuses the replacement there, and the new transport is closed. Until the old
+session is closed, both sessions are open to the instrument; an N6700 accepts several LAN
+connections. An exclusive VISA resource that cannot be opened twice is not retried after closing
+the old session, because a second failure would lose it: such a replacement fails with the old
+session intact, and the caller has to `disconnect()` first. If the old teardown fails after the new
+open, it is logged and the new session is published anyway; any other failure before publication
+closes the new session, so it is never half published.
 
 A session is published under its alias only after it has opened and its identity
 was accepted.
@@ -85,7 +98,7 @@ output-off. The early one is best effort and never replaces it.
 `disconnect()`, `disconnect_all()` and `connect(replace=True)` do the same through
 `_teardown_lock()`, but only when the teardown is certain to go ahead: the shutdown on
 disconnect is enabled, no capture holds the digitizer lease and, for a replacement, the
-arguments were accepted. From that check until the teardown holds the alias lock, new
+arguments were accepted and the new session has opened. From that check until the teardown holds the alias lock, new
 captures on the alias are refused, because one could otherwise get the teardown refused
 after its outputs were switched off. If the early output-off fails and the session does
 not survive it, the teardown reports `LPDS-SAF-010` (a replacement logs it).
