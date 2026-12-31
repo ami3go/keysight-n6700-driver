@@ -286,7 +286,7 @@ class AcquisitionCoordinator:
         if owner is None:
             return
         normalized = " ".join(command.strip().upper().split())
-        if owner.thread_id == threading.get_ident():
+        if owner.is_current_thread:
             if self._overwrites_capture(normalized):
                 raise DriverResourceConflictError(
                     f"{command!r} would overwrite the capture held on channel {owner.channel}; "
@@ -300,7 +300,7 @@ class AcquisitionCoordinator:
             return
         raise DriverResourceBusyError(
             f"digitizer acquisition on channel {owner.channel} owns {alias}; "
-            f"{command!r} from another thread rejected"
+            f"{command!r} from another thread rejected{owner.recovery_hint}"
         )
 
     def require_no_acquisition_change(self, alias: str, operation: str) -> None:
@@ -318,7 +318,7 @@ class AcquisitionCoordinator:
             owner = self._owners.get(alias)
         if owner is None:
             return
-        if owner.thread_id == threading.get_ident():
+        if owner.is_current_thread:
             raise DriverResourceConflictError(
                 f"{operation} would change the acquisition settings of the capture held "
                 f"on channel {owner.channel}; fetch or abort it first"

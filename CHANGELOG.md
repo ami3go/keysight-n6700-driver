@@ -7,6 +7,8 @@ All notable changes to this project are documented here. See
 
 ### Fixed
 
+A new thread that happens to get the ID of an exited capture owner no longer has the owner's access to typed calls (#137). It is refused like any other thread, and the error now says that `abort_digitize()` recovers the abandoned capture.
+
 The guard against a range change on an energized output (`LPDS-SAF-020`) can no longer be raced (#136). Another thread could enable the output after the guard had read it as OFF and before the range was written. All source and SMU methods that take a range now hold the alias from the check to the write; the commands are the same.
 
 `reconnect()` no longer trusts anything cached from the old connection (#134). Channel groups, module limits and configured LIST/ARB profiles survived it, also after a reboot or a power cycle; a channel could then be refused as a member of a group that no longer existed. **Behavior change:** existing channel handles become stale, so get new ones from the driver, and profiles must be configured again. `reconnect()` is refused with `DriverResourceBusyError` while a digitizer capture is held on a working session, as `disconnect()` is. It still switches no output.
