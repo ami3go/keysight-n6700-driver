@@ -879,6 +879,11 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
             states = dict(
                 zip(outputs.masters, (parse_bool(item) for item in raw_states), strict=True)
             )
+        if outputs.members and not self._strict_error_checking:
+            # The refused member output-offs would block the next checked enable.
+            # With strict checking, shutdown_all() reads the queue itself, because
+            # it still needs it to find a rejected abort.
+            self._discard_shutdown_errors(alias, session, timeout)
         results: list[ShutdownChannelResult] = []
         for channel in sorted((*outputs.masters, *outputs.members)):
             master = outputs.members.get(channel, channel)
@@ -896,6 +901,21 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
                 )
             )
         return ShutdownResult(tuple(results))
+
+    @staticmethod
+    def _discard_shutdown_errors(alias: str, session: ScpiSession, timeout_s: float | None) -> None:
+        """Empty and log the error queue; the outputs are read back already, so never raise."""
+        try:
+            errors = ScpiErrorQueue(client=session.client).drain(timeout_s=timeout_s)
+        except Exception as exc:
+            _log.warning("SCPI error queue not read after the shutdown of %r: %s", alias, exc)
+            return
+        if errors:
+            _log.warning(
+                "SCPI errors queued before or during shutdown of %r: %s",
+                alias,
+                [(item.code, item.message) for item in errors],
+            )
 
     def _apply_safe_state(self, alias: str, session: ScpiSession, *, reason: str) -> None:
         if not self._auto_shutdown_on_disconnect:

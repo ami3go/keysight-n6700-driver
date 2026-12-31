@@ -134,8 +134,8 @@
     still be an independent output, so the shutdown also sends `OUTP OFF` to each
     member on its own. With the group in effect the instrument refuses that with
     +312 and changes nothing (its master is already off); these +312 errors are
-    then in the error queue, and `shutdown_all()` logs them as it logs other
-    queued errors.
+    then in the error queue, and `shutdown_all()` empties the queue and logs
+    them with any other queued errors, also with strict error checking off (#138).
   - Whether a mainframe with N678xA SMUs answers `SYST:GRO:CAT?` (grouping does
     not apply to N678xA). If the query fails or its reply cannot be parsed, the
     shutdown relies on the `OUTP OFF,(@1:count)` it has already sent and logs a
