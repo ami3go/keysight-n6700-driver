@@ -235,11 +235,8 @@ class _AliasFacade:
     def write_checked(self, command: str) -> None:
         self._driver.write_checked(command, alias=self._alias, operation="channel")
 
-    def operation_lock(self) -> AbstractContextManager[None]:
-        return self._driver._operation_lock(alias=self._alias)
-
     def alias_lock(self) -> AbstractContextManager[bool]:
-        # Unlike operation_lock() this needs no live session, so a stale handle
+        # Unlike _operation_lock() this needs no live session, so a stale handle
         # still reports its own error (stale token, superseded wait).
         return self._driver._alias_lock(self._alias)
 
@@ -3072,7 +3069,8 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
     ) -> DigitizeTiming:
         """Reserve and verify an exact acquisition configuration in one session transaction.
 
-        Holds this session's reentrant operation lock from the first setting
+        Holds the alias lock, but not the core client lock (an emergency
+        output-off still goes out between two commands), from the first setting
         through configured points/offset/interval, shared-memory consistency
         checks and error-queue readback. The driver-wide alias acquisition
         lease then remains owned by this same thread/channel until validated
@@ -3085,7 +3083,7 @@ class N6700(BaseInstrument, CapabilityDiscoveryMixin, ConfigurationMixin):
         the physical mainframe against external independent controllers.
         """
         key = self._resolve_alias(alias)
-        with self._operation_lock(alias=key):
+        with self._alias_lock(key):
             target = self.load(channel, alias=key)
             target.configure_digitize(
                 function, points=points, interval_s=interval_s, offset_points=offset_points

@@ -121,8 +121,6 @@ class _DriverProtocol(Protocol):
 
     def write_scpi(self, command: str) -> None: ...
 
-    def operation_lock(self) -> AbstractContextManager[None]: ...
-
     def alias_lock(self) -> AbstractContextManager[bool]: ...
 
     def output_off_waiting(self) -> bool: ...
@@ -1271,18 +1269,22 @@ class PowerSupplyChannel(_ProfileCodec, BaseChannel):
         program: Callable[[], None],
         verify: Callable[[], _ConfigT],
     ) -> _ConfigT:
-        """Output-OFF guarded program/verify transaction with cleanup on failure."""
+        """Output-OFF guarded program/verify transaction with cleanup on failure.
+
+        The alias lock keeps other typed calls out. The core client lock is not
+        held: an emergency output-off for another channel must get in between
+        two commands.
+        """
         with self._channel_transaction(self._transient_lock):
-            with self._driver.operation_lock():
-                self._require_output_off_for_configuration()
-                try:
-                    self._invalidate_transient_tokens()
-                    self._prepare_transient_configuration()
-                    program()
-                    config = verify()
-                except BaseException as primary:
-                    self._configuration_failed(primary)
-                    raise
+            self._require_output_off_for_configuration()
+            try:
+                self._invalidate_transient_tokens()
+                self._prepare_transient_configuration()
+                program()
+                config = verify()
+            except BaseException as primary:
+                self._configuration_failed(primary)
+                raise
             self._transient_config = config
             self._transient_mode = mode
             self._transient_state = "configured"
@@ -3774,26 +3776,29 @@ class ElectronicLoadChannel(_ProfileCodec, BaseChannel):
         program: Callable[[], None],
         verify: Callable[[float | None], LoadProfileConfiguration],
     ) -> LoadProfileConfiguration:
-        """Input-OFF guarded program/verify transaction with cleanup on failure."""
+        """Input-OFF guarded program/verify transaction with cleanup on failure.
+
+        Holds the alias lock but not the core client lock, see
+        :meth:`PowerSupplyChannel._run_configuration`.
+        """
         with self._channel_transaction(self._profile_lock):
-            with self._driver.operation_lock():
-                # Checked before any write: a refused call must not abort a
-                # profile that is already running on an energized input.
-                if self.get_input():
-                    raise DriverPreconditionError(
-                        "load profiles must be configured while the input is OFF"
-                    )
-                limit = self._check_load_envelope(mode, low, high, maximum_current_a)
-                try:
-                    self._profile_generation += 1
-                    self._stop_profile_system()
-                    for scpi in self._PROFILE_SCPI:
-                        self._write(f"{scpi}:MODE FIX,{self._chan}")
-                    program()
-                    config = verify(limit)
-                except BaseException as primary:
-                    self._profile_configuration_failed(primary)
-                    raise
+            # Checked before any write: a refused call must not abort a
+            # profile that is already running on an energized input.
+            if self.get_input():
+                raise DriverPreconditionError(
+                    "load profiles must be configured while the input is OFF"
+                )
+            limit = self._check_load_envelope(mode, low, high, maximum_current_a)
+            try:
+                self._profile_generation += 1
+                self._stop_profile_system()
+                for scpi in self._PROFILE_SCPI:
+                    self._write(f"{scpi}:MODE FIX,{self._chan}")
+                program()
+                config = verify(limit)
+            except BaseException as primary:
+                self._profile_configuration_failed(primary)
+                raise
             self._profile_config = config
             self._profile_state = "configured"
             return config
