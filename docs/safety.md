@@ -32,6 +32,12 @@
   reads the error queue before it, and does not wait for another thread's call
   on the alias: it goes out at once and is repeated and verified once the alias
   is free.
+- These configure-then-enable calls hold the alias from the first setting to
+  the enable readback: another thread's setting or output switch on the alias
+  waits until they end. An emergency output-off (`shutdown_all()`, `OUTP OFF`,
+  a teardown) does not wait and goes out between two commands; the call then
+  does not switch the output or input on, switches it off and verifies it (even
+  one that was ON before) and raises `DriverInterlockError` (`LPDS-SAF-030`).
 - Changing a source range while the output is ON may cause a temporary output
   dropout, so every typed source method that takes a range
   (`set_voltage_range`, `set_current_range`, and the `voltage_range=` /

@@ -7,7 +7,7 @@ import logging
 import math
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from time import monotonic, sleep
 from typing import ClassVar, Literal, NamedTuple, Protocol, TypeVar
 
@@ -21,6 +21,7 @@ from .exceptions import (
     DriverArgumentValueError,
     DriverCommandRejectedError,
     DriverError,
+    DriverInterlockError,
     DriverMalformedResponseError,
     DriverOperationUncertainError,
     DriverPreconditionError,
@@ -122,6 +123,10 @@ class _DriverProtocol(Protocol):
     def operation_lock(self) -> AbstractContextManager[None]: ...
 
     def alias_lock(self) -> AbstractContextManager[bool]: ...
+
+    def output_off_waiting(self) -> bool: ...
+
+    def refusing_enables(self) -> AbstractContextManager[None]: ...
 
     def write_checked(self, command: str) -> None: ...
 
@@ -380,15 +385,15 @@ class BaseChannel:
         return format_channel_list(self.channel)
 
     @contextmanager
-    def _channel_transaction(self, channel_lock: threading.RLock) -> Iterator[None]:
-        """Hold ``channel_lock`` for a block that performs I/O.
+    def _channel_transaction(self, channel_lock: threading.RLock | None = None) -> Iterator[None]:
+        """Hold the alias lock, and ``channel_lock`` if given, for a block that performs I/O.
 
         Lock order is alias lock, then channel lock. Teardown, rediscovery and
         terminal faults take the channel locks while holding the alias lock, so
         a block that takes the alias lock second, as any I/O does, can deadlock
         against them. Take ``channel_lock`` alone only for blocks without I/O.
         """
-        with self._driver.alias_lock(), channel_lock:
+        with self._driver.alias_lock(), channel_lock or nullcontext():
             yield
 
     def _invalidate_discovery(self) -> None:
@@ -500,27 +505,50 @@ class BaseChannel:
 
         ``verify=False`` skips the check only when ``enable`` is false. A failure
         never switches off an output that was already ON; the error reports it.
+
+        The whole sequence holds the alias lock, so another thread's call on the
+        alias goes before or after it, never between the check and the enable.
+        An output-off from ``shutdown_all()``, a teardown or a typed output-off
+        still goes out early, between two commands. After that the enable is
+        refused (``LPDS-SAF-030``) and the output is switched off and verified,
+        even one that was ON before the call.
         """
-        try:
-            program()
-            if verify or enable:
-                self._driver.check_errors()
-            # Read after programming: a priority-mode change switches the output off.
-            was_on = enable and self._get_enable_state() is not False
-        except BaseException as primary:
-            self._note_live_output(primary)
-            raise
-        if not enable:
-            return
-        try:
-            self._set_enable_state_verified(True)
-            self._driver.check_errors()
-        except BaseException as primary:
-            if was_on:
+        with self._channel_transaction():
+            try:
+                if enable:
+                    self._refuse_after_output_off()
+                program()
+                if verify or enable:
+                    self._driver.check_errors()
+                # Read after programming: a priority-mode change switches the output off.
+                was_on = enable and self._get_enable_state() is not False
+            except BaseException as primary:
                 self._note_live_output(primary)
-            else:
-                self._switch_off_after_failed_enable(primary)
-            raise
+                raise
+            if not enable:
+                return
+            try:
+                # Refused under the client lock if an output-off went out first.
+                with self._driver.refusing_enables():
+                    self._set_enable_state_verified(True)
+                self._driver.check_errors()
+                # An output-off sent right after the enable is still waiting now.
+                self._refuse_after_output_off()
+            except BaseException as primary:
+                if was_on and not self._driver.output_off_waiting():
+                    self._note_live_output(primary)
+                else:
+                    self._switch_off_after_failed_enable(primary)
+                raise
+
+    def _refuse_after_output_off(self) -> None:
+        if self._driver.output_off_waiting():
+            raise DriverInterlockError(
+                f"channel {self.channel} was not left enabled: an emergency output-off "
+                "on this alias went out during the call and waits for it to end",
+                code="LPDS-SAF-030",
+                severity="high",
+            )
 
     def _note_live_output(self, primary: BaseException) -> None:
         """Say on ``primary`` that the output is, or may be, ON; never switches it off."""

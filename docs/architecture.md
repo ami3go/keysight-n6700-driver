@@ -90,6 +90,17 @@ captures on the alias are refused, because one could otherwise get the teardown 
 after its outputs were switched off. If the early output-off fails and the session does
 not survive it, the teardown reports `LPDS-SAF-010` (a replacement logs it).
 
+A configure-then-enable call (SMU `configure_*_priority()`, load `configure_*()`, `set_input(True)`)
+holds the alias lock from its first setting through the error-queue check, the enable and its
+readback, so no other thread's call on the alias can come between the check and the enable. It
+takes no channel lock for the sequence and holds the core client lock only per command, so the
+early output-off above still goes out between two of its commands. An early output-off counts as
+waiting from the moment it is sent, under the client lock, until its thread holds the alias lock.
+While one is waiting, the sequence refuses to start the enable, and the enable command itself is
+refused under the client lock just before it would be written (`_refusing_enables()`), so it either
+goes out before the output-off or not at all. Either way the call fails with `LPDS-SAF-030` and
+switches the channel off (verified); the waiting output-off then repeats and verifies its own.
+
 ## Beyond the transport/session layer
 
 The driver also composes `scpi_driver_core.execution`/`tracing` directly,
