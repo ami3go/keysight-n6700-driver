@@ -33,6 +33,11 @@ power systems, with an optional Robot Framework adapter.
   other mainframes or firmware, protection trip/clear, remote/local
   control, or the `*RST` vector.
 
+  **v0.11.0rc1 is a pre-release.** The hardware runs above used v0.10.0 or
+  earlier. The shutdown, protection-clear, enable and discovery sequences have
+  changed since and have only been tested on the simulator. See
+  [`history/v0.11.0rc1.md`](history/v0.11.0rc1.md).
+
 ## Why this repo exists
 
 This driver follows the [Lab pyDrivers Standard

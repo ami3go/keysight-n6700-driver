@@ -3,7 +3,12 @@
 All notable changes to this project are documented here. See
 [`history/`](history/) for the detailed per-release record.
 
-## Unreleased
+## v0.11.0rc1 — 2027-01-01 (pre-release)
+
+Release candidate: safety, locking and digitizer fixes since v0.10.0, tested on the simulator only.
+**Not yet run on real hardware.** Many calls behave differently; read
+[`history/v0.11.0rc1.md`](history/v0.11.0rc1.md) before upgrading. Distribution version 0.11.0rc1
+(display/archive 26.29).
 
 ### Fixed
 

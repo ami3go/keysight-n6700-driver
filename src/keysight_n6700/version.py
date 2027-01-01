@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-DISPLAY_VERSION = "26.28"
-ARCHIVE_VERSION = "v26.28"
-PYTHON_VERSION = "0.10.0"
+DISPLAY_VERSION = "26.29"
+ARCHIVE_VERSION = "v26.29"
+PYTHON_VERSION = "0.11.0rc1"
 RELEASE_KIND = "public"
 
 __version__ = PYTHON_VERSION
