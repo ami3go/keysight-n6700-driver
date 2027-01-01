@@ -10,6 +10,12 @@ compliance or silently drop it.
 **Reviewed against v0.8.0, 2026-10-22.** Dated "Update"/"Closed"/"Open" entries
 below keep their original dates; the summary here is the current picture.
 
+**Update 2027-01-01 (v0.11.0rc1):** all hardware evidence below predates this
+release candidate. The shutdown, protection-clear, enable and discovery command
+sequences have changed since and have run on the simulator only. Until the
+acceptance suite is repeated, treat the "pass" entries as evidence for v0.10.0
+and earlier. What to run is listed in `history/v0.11.0rc1.md`.
+
 | Area | State at v0.8.0 | Evidence |
 | --- | --- | --- |
 | N6775A + N6791A path on one N6700C | Hardware acceptance §1-§7 pass; README label "fully tested for the N6775A + N6791A path" (scoped) | `docs/hardware_acceptance_tests.md`, `results/` |

@@ -1,6 +1,7 @@
 # Release notes
 
-Current release: v0.7.8. See [`CHANGELOG.md`](../CHANGELOG.md) for the
+Current pre-release: v0.11.0rc1 (simulator-tested only, see
+[`history/v0.11.0rc1.md`](../history/v0.11.0rc1.md)). Latest release: v0.10.0. See [`CHANGELOG.md`](../CHANGELOG.md) for the
 concise index and [`history/`](../history/) for the detailed per-release
 record of every version.
 
