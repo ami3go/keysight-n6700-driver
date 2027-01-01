@@ -37,6 +37,15 @@ def connect(port: int) -> socket.socket:
     return result
 
 
+def wait_for_session_end(server: SimulatorTCPServer) -> None:
+    """Wait until the server has ended the session of a client that just closed.
+
+    It does so on its own thread; until then a new client is refused as busy.
+    """
+    assert server.owner_lock.acquire(timeout=2), "the previous session did not end"
+    server.owner_lock.release()
+
+
 def test_virtual_only_identity_banner_requires_no_client_request_or_credentials() -> None:
     with running_server() as server:
         identity_host, identity_port = server.identity_server.server_address
@@ -78,6 +87,7 @@ def test_tcp_fragmented_compound_query_and_stateful_disconnect() -> None:
             sock.sendall(b"OUTP? (@1);:VOLT? (@1);:STAT:QUES:COND? (@1);")
             sock.sendall(b":STAT:QUES:COND? (@2);:SYST:ERR?\n")
             assert response.readline() == b'1;12.0;0;0;0,"No error"\n'
+        wait_for_session_end(server)
         with connect(port) as second, second.makefile("rb") as response:
             second.sendall(b"OUTP? (@1)\n")
             assert response.readline() == b"0\n"
@@ -137,6 +147,7 @@ def test_invalid_messages_fail_closed_and_cannot_exceed_buffer() -> None:
             sock.sendall(b"BOGUS?\nSYST:ERR?\n")
             assert response.readline() == b"\n"
             assert b"-113" in response.readline()
+        wait_for_session_end(server)
         with connect(port) as sock, sock.makefile("rb") as response:
             sock.sendall(b"X" * 65537)
             assert b"too long" in response.readline()
