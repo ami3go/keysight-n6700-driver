@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. See
 [`history/`](history/) for the detailed per-release record.
 
+## Unreleased
+
+### Added
+
+Guarded hardware test for protection trip and clear (`tests/hardware/test_hardware_protection_trip.py`, off by default). It trips OVP, OCP and a coupled load trip at 5 V and 0.2 A, and checks that the output stays OFF after `clear_protection()`. Not run on hardware yet; the driver is unchanged.
+
 ## v0.11.0rc1 — 2027-01-01 (pre-release)
 
 Release candidate: safety, locking and digitizer fixes since v0.10.0, tested on the simulator only.

@@ -120,7 +120,15 @@ answer that differs from the driver's assumptions in `docs/safety.md`
 
 The Programmer's Reference says the clear restores the output "to the state it was
 in before the fault condition occurred". The driver relies on an `OUTP OFF` sent
-while the channel is tripped to change that state. At a harmless voltage, with no DUT:
+while the channel is tripped to change that state. Run the guarded test, with no DUT
+connected; the variables are in `docs/hardware_acceptance_tests.md` section 8:
+
+```bash
+pytest tests/hardware/test_hardware_protection_trip.py -v | tee $RUN/protection_trip.txt
+```
+
+Attach the JSON files from `results/hardware_protection_trip/` as well. The test does
+the following for an OVP, a coupled and an OCP trip; by hand, for OVP:
 
 1. Output ON, trip it (for example lower the OVP below the setpoint). Record
    `OUTP? (@1)` while it is tripped. If it reads 0, `restore_output=True` never

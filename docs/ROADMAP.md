@@ -29,7 +29,7 @@ is by dependency and by how cheaply the bench can close each item.
 
 | Item | Why | Done when |
 |---|---|---|
-| Protection trip/clear HIL | Not exercised on hardware at all | Guarded test trips OVP/OCP on the supply and OCP/OPP on the load, then clears; both channels end OFF |
+| Protection trip/clear HIL | Not exercised on hardware at all. The guarded test exists (`docs/hardware_acceptance_tests.md` §8) but has not been run | It passes: OVP and OCP trips on the supply and a coupled trip on the load, then clears; both channels end OFF. The load's own OCP/OPP levels are fixed near its ratings and are not provoked |
 | Remote/local control | `get/set_remote_state`, `remote_lockout` are simulator-gated | Behaviour checked on the N6700C, gate lifted or documented as unsupported |
 | `*RST` conformance vector | Opt-in, never run | Vector passes with `N6700_HIL_PROTOCOL_ALLOW_RESET=yes` |
 | Soak and fault injection | Needed before any unattended use | Hours-long buck run plus injected transport faults; no stale lease, safe state every time |
