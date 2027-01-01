@@ -275,9 +275,50 @@ protection flags, and an empty error queue:
 The report is retained in
 `results/hardware_buck_regulation/20261022_buck_3v3/`.
 
+## 8. `test_hardware_protection_trip.py` — guarded protection trip and clear
+
+Trips protection on purpose at 5 V and 0.2 A, clears it with
+`clear_protection()` and watches for 1 s that the output does not come back.
+Not run on hardware yet.
+
+1. OVP trip on the supply, by lowering its OVP level from 10 V to 3 V.
+2. Coupled trip (`OUTP:PROT:COUP ON`): the supply trip must disable the load
+   input and set its PROT bit. The load's own over-voltage, over-current and
+   over-power trips have fixed levels near its ratings and are not provoked.
+3. OCP trip on the supply: the load asks for 0.4 A. Needs the supply output
+   wired to the load input.
+
+| Variable | Meaning |
+|---|---|
+| `N6700_HIL_PROTECTION_ENABLED` | must be `true` |
+| `N6700_HIL_PROTECTION_PS_CHANNEL` | power-supply channel (not an SMU), no default |
+| `N6700_HIL_PROTECTION_LOAD_CHANNEL` | N679xA channel; without it checks 2 and 3 are skipped |
+| `N6700_HIL_PROTECTION_LOAD_WIRED` | `yes` if the supply output is wired to that load; without it check 3 is skipped |
+| `N6700_HIL_PROTECTION_CONFIRM` | exact phrase `TRIP_REVIEWED_PROTECTION` — attests that **no DUT** is connected, at most that load channel |
+
+```bash
+N6700_HIL_ENABLED=true N6700_RESOURCE=192.168.1.50 N6700_CONNECTION_TYPE=ethernet \
+N6700_HIL_PROTECTION_ENABLED=true N6700_HIL_PROTECTION_PS_CHANNEL=1 \
+N6700_HIL_PROTECTION_LOAD_CHANNEL=2 N6700_HIL_PROTECTION_LOAD_WIRED=yes \
+N6700_HIL_PROTECTION_CONFIRM=TRIP_REVIEWED_PROTECTION \
+  pytest tests/hardware/test_hardware_protection_trip.py -v
+```
+
+Refuses to run if any channel is ON or already tripped, if the error queue is
+not empty, if output groups are defined, or if the supply terminals read more
+than 0.5 V while OFF. Teardown switches every output off, sets the supply to
+its minimum voltage and restores OVP, OCP and coupling; the supply keeps the
+0.2 A limit and the load stays in CC mode at 0.05 A. If a check fails with the
+trip still latched, the trip is left latched and reported. Every reading goes
+to `results/hardware_protection_trip/<timestamp>_<check>.json`, including what
+`OUTP?` reads while tripped, which the manuals do not say.
+
+If a check reports `CAME BACK ON`, do not use `clear_protection()` with a DUT
+connected until the driver is changed.
+
 ## What none of these prove
 
-Passing all seven is real evidence the driver's read-only calls, one basic
+Passing sections 1-7 is real evidence the driver's read-only calls, one basic
 enable/measure/disable cycle, the power-supply/electronic-load interaction,
 (for the vectors this mainframe's topology supports) LPDS-019 conformance
 itself, a digitize configuration/arm/trigger/fetch round trip, and one
@@ -285,7 +326,7 @@ guarded source-voltage transient lifecycle, and a buck DUT's load/line
 regulation under a real-current load LIST all work
 against your specific instrument and wiring. It does not cover SMU
 priority-mode switching on real SMU hardware (no SMU vector can pass
-without one installed), protection-trip/clear behavior, remote/local
+without one installed), protection-trip/clear behavior (section 8, not run yet), remote/local
 control, or every possible trigger/input topology. A current-level-triggered
 DUT transient is covered by the retained matrix above, while the digitize
 smoke test itself uses a software trigger. See
