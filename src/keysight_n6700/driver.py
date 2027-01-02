@@ -28,9 +28,9 @@ from scpi_driver_core.tracing.observer import Tracer
 from scpi_driver_core.tracing.redaction import Redactor
 from scpi_driver_core.transport.base import Transport
 from scpi_driver_core.transport.models import ReplayPolicy, TransportState
-from scpi_driver_core.transport.tcp import TcpTransport
 from scpi_driver_core.transport.visa import VisaTransport
 
+from ._tcp import TcpTransport
 from ._translate import translated
 from .acquisition import DigitizeTiming
 from .acquisition_lease import AcquisitionCoordinator
