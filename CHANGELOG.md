@@ -9,6 +9,10 @@ All notable changes to this project are documented here. See
 
 Guarded hardware test for protection trip and clear (`tests/hardware/test_hardware_protection_trip.py`, off by default). It trips OVP, OCP and a coupled load trip at 5 V and 0.2 A, and checks that the output stays OFF after `clear_protection()`. Not run on hardware yet; the driver is unchanged.
 
+### Fixed
+
+A surplus reply line on a TCP connection is no longer read as the answer to the next query (ami3go/power_supply_test#1138). Every later reading was then one reply behind, without an error. **Behavior change:** data that is already waiting when a query is about to be sent faults the session, as a timeout does, and the query is not sent. Commands without a reply, such as `OUTP OFF`, are still sent. VISA connections are not covered. Tested on loopback only; it is not known whether a real N6700 ever sends a surplus line.
+
 ## v0.11.0rc1 — 2027-01-01 (pre-release)
 
 Release candidate: safety, locking and digitizer fixes since v0.10.0, tested on the simulator only.
